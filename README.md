@@ -26,7 +26,7 @@ covers the topics and entities discussed in the posts (LDA, BERTopic, BERT NER).
                                   │
                                   └─► decoder ─► masked reconstruction loss
 
- loss = MSE(ŝ, ŷ) + α · L_recon          (α = 0.1)
+ loss = MSE(ŝ, ŷ) + α · L_recon      
 ```
 
 ## Method
