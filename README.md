@@ -6,7 +6,7 @@ asset metadata compressed by an autoencoder), trained against an ensemble
 sentiment target built from three off-the-shelf models. The pipeline also
 covers the topics and entities discussed in the posts (LDA, BERTopic, BERT NER).
 
-> **Status:** research in progress. Developed in summer 2025 on Kaggle as a
+> **Status:** research in progress. Developed in summer 2025 as a
 > research assistant project at the School of Finance, Shanghai University of
 > Finance and Economics (advisor: Prof. Han Ma). The exploratory notebooks
 > were refactored into this package and released in December 2026.
