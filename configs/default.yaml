@@ -1,0 +1,50 @@
+seed: 42
+
+data:
+  posts_csv: data/raw/posts.csv       # full_body + metadata columns, one row per post
+  nrows: null                         # optionally cap the number of rows read
+  exclude_post_ids: null              # optional CSV with a post_id column (manual screening)
+  val_frac: 0.1
+  test_frac: 0.1
+
+labels:
+  out_dir: data/processed
+  teachers: [roberta, finbert, vader]
+  teacher_models: {}                  # override Hugging Face ids, e.g. {finbert: /path/to/local/finbert}
+  batch_size: 256
+  max_length: 128
+
+model:
+  text_model: ProsusAI/finbert
+  max_length: 128
+  latent_dim: 128
+  ae_hidden_dim: 512
+  head_hidden_dim: 128
+  dropout: 0.1
+  recon_weights: [1.0, 1.0, 1.0]   # dense, multi-hot, one-hot
+  lora:
+    r: 16
+    alpha: 32
+    dropout: 0.05
+    target_modules: [query, key, value]
+    pooling: cls
+    gradient_checkpointing: false
+
+train:
+  epochs: 5
+  batch_size: 32
+  eval_batch_size: 128
+  encoder_lr: 5.0e-5
+  head_lr: 1.0e-3
+  weight_decay: 0.01
+  warmup_ratio: 0.06
+  recon_alpha: 0.1
+  max_grad_norm: 1.0
+  patience: 2
+  num_workers: 2
+  log_every: 100
+
+eval:
+  n_boot: 2000
+
+output_dir: outputs/full
