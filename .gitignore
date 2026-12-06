@@ -6,8 +6,12 @@ __pycache__/
 .venv/
 .DS_Store
 
-data/raw/
-data/processed/
+# private data, configs with the private schema, per-post outputs
+data/*
+!data/README.md
+configs/local.yaml
+configs/colab.yaml
 outputs/
 *.pt
 *.parquet
+*.npz

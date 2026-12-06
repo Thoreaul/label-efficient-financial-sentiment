@@ -1,16 +1,31 @@
+# Shared defaults. Dataset-specific column names go in a private config that
+# extends this file (configs/local.yaml, git-ignored; see configs/local.example.yaml).
+
 seed: 42
 
+paths:
+  processed_dir: data/processed     # prepared posts, targets, token cache (private)
+  output_dir: outputs               # per-run metrics + per-post predictions (private)
+  results_dir: results              # aggregate tables and figures only (publishable)
+
 data:
-  posts_csv: data/raw/posts.csv       # full_body + metadata columns, one row per post
-  nrows: null                         # optionally cap the number of rows read
-  exclude_post_ids: null              # optional CSV with a post_id column (manual screening)
-  val_frac: 0.1
-  test_frac: 0.1
+  posts_csv: data/raw/posts.csv
+  text_col: full_body
+  label:                            # one-hot group holding the poster's self-reported stance
+    prefix: stance
+    positive: Bullish
+    negative: Bearish
+  features:
+    dense: []                       # continuous columns (standardized with train-split statistics)
+    multi_hot: []                   # 0/1 columns without a shared prefix
+    categorical: []                 # field names of one-hot groups "<field>_<value>"
+  exclude_prefixes: []
+  splits: {val: 0.1, test: 0.2}     # remainder is train; assigned by hashing the post text
 
 labels:
-  out_dir: data/processed
   teachers: [roberta, finbert, vader]
-  teacher_models: {}                  # override Hugging Face ids, e.g. {finbert: /path/to/local/finbert}
+  teacher_models: {}                # override Hugging Face ids, e.g. {finbert: /path/to/finbert}
+  ensemble: pca                     # weak target: pca | mean
   batch_size: 256
   max_length: 128
 
@@ -21,7 +36,8 @@ model:
   ae_hidden_dim: 512
   head_hidden_dim: 128
   dropout: 0.1
-  recon_weights: [1.0, 1.0, 1.0]   # dense, multi-hot, one-hot
+  mask_prob: 0.15                   # denoising: probability of masking each metadata field
+  recon_weights: [1.0, 1.0, 1.0]    # dense, multi-hot, categorical
   lora:
     r: 16
     alpha: 32
@@ -29,22 +45,94 @@ model:
     target_modules: [query, key, value]
     pooling: cls
     gradient_checkpointing: false
+    full_finetune: false
 
 train:
-  epochs: 5
-  batch_size: 32
-  eval_batch_size: 128
+  epochs: 3
+  batch_size: 64
+  eval_batch_size: 256
   encoder_lr: 5.0e-5
   head_lr: 1.0e-3
   weight_decay: 0.01
   warmup_ratio: 0.06
-  recon_alpha: 0.1
+  recon_alpha: 0.1                  # loss = objective + recon_alpha * reconstruction
+  min_steps: 0
   max_grad_norm: 1.0
   patience: 2
   num_workers: 2
-  log_every: 100
+  log_every: 200
+
+sup_train: &sup_train               # supervised runs: fewer posts, so more passes and a step floor
+  epochs: 5
+  min_steps: 400
+
+methods:
+  # weak supervision: regress the label-free teacher ensemble on all training posts
+  weak_text:                  {objective: weak, text: true,  metadata: false}
+  weak_multimodal:            {objective: weak, text: true,  metadata: true}
+  weak_metadata:              {objective: weak, text: false, metadata: true}
+  # supervised: BCE on self-reported stance of labeled training posts
+  sup_text:                   {objective: supervised, text: true,  metadata: false, train: *sup_train}
+  sup_multimodal:             {objective: supervised, text: true,  metadata: true,  train: *sup_train}
+  sup_metadata:               {objective: supervised, text: false, metadata: true,  train: *sup_train}
+  # two-stage: weak pretraining, then supervised fine-tuning (same seed)
+  twostage_text:              {objective: supervised, text: true, metadata: false, init_from: weak_text, train: *sup_train}
+  twostage_multimodal:        {objective: supervised, text: true, metadata: true,  init_from: weak_multimodal, train: *sup_train}
+  # ablations of the metadata branch
+  weak_multimodal_norecon:    {objective: weak, text: true, metadata: true, train: {recon_alpha: 0.0}}
+  weak_multimodal_nomask:     {objective: weak, text: true, metadata: true, mask_prob: 0.0}
+  weak_multimodal_pretrained: {objective: weak, text: true, metadata: true, pretrain_metadata_epochs: 5}
+
+plan:
+  seeds: [0, 1, 2, 3, 4]
+  label_fracs: [0.01, 0.05, 0.25, 1.0]          # used by the TF-IDF baseline
+  stages:
+    main:
+      methods: [weak_text, weak_multimodal, weak_metadata, sup_text, sup_multimodal, sup_metadata,
+                twostage_text, twostage_multimodal]
+    label_efficiency:
+      methods: [sup_text, twostage_text, sup_multimodal, twostage_multimodal]
+      label_fracs: [0.01, 0.05, 0.25]
+      n_seeds: 3
+    ablations:
+      methods: [weak_multimodal_norecon, weak_multimodal_nomask, weak_multimodal_pretrained]
+      n_seeds: 3
 
 eval:
   n_boot: 2000
 
-output_dir: outputs/full
+report:
+  main_table: [teacher_roberta, teacher_finbert, teacher_vader, ensemble_mean, ensemble_pca, stacked_teachers,
+               tfidf_lr, weak_metadata, weak_text, weak_multimodal, weak_multimodal_norecon, weak_multimodal_nomask,
+               weak_multimodal_pretrained, sup_metadata, sup_text, sup_multimodal, twostage_text, twostage_multimodal]
+  labels:
+    teacher_roberta: Twitter-RoBERTa (zero-shot)
+    teacher_finbert: FinBERT (zero-shot)
+    teacher_vader: VADER
+    ensemble_mean: Teacher ensemble (mean)
+    ensemble_pca: Teacher ensemble (PCA) = weak target
+    stacked_teachers: Stacked teachers (LR on labels)
+    tfidf_lr: TF-IDF + LR (labels)
+    weak_metadata: Weak · metadata only
+    weak_text: Weak · text (FinBERT-LoRA)
+    weak_multimodal: Weak · text + metadata
+    weak_multimodal_norecon: Weak · text + metadata, no reconstruction loss
+    weak_multimodal_nomask: Weak · text + metadata, no input masking
+    weak_multimodal_pretrained: Weak · text + metadata, pretrained AE
+    sup_metadata: Supervised · metadata only
+    sup_text: Supervised · text
+    sup_multimodal: Supervised · text + metadata
+    twostage_text: Weak → supervised · text
+    twostage_multimodal: Weak → supervised · text + metadata
+  comparisons:                       # paired bootstrap on test AUC, A vs. B
+    - [weak_text, ensemble_pca]        # does the student beat its own target?
+    - [weak_text, teacher_finbert]
+    - [weak_multimodal, weak_text]     # does metadata help (weak)?
+    - [sup_multimodal, sup_text]       # does metadata help (supervised)?
+    - [twostage_text, sup_text]        # does weak pretraining help?
+    - [twostage_multimodal, sup_multimodal]
+    - [sup_text, tfidf_lr]
+  label_efficiency: [tfidf_lr, sup_text, twostage_text, sup_multimodal, twostage_multimodal]
+  subgroup_methods: [weak_text, weak_multimodal, sup_text, sup_multimodal]
+  subgroups: []                       # categorical fields to break results down by
+  min_subgroup_n: 100

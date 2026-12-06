@@ -1,32 +1,30 @@
 # Data
 
 The dataset used in this project is not public and is not included in this
-repository. To run the pipeline on your own data, place a CSV under
-`data/raw/` (or point `data.posts_csv` in `configs/default.yaml` elsewhere).
+repository. Everything under `data/` except this file is git-ignored.
 
 ## Expected input
 
-One row per post:
+One CSV, one row per post:
 
-| Column(s) | Type | Content |
-|---|---|---|
-| `full_body` | text | post text |
-| any numeric columns not restricted to {0, 1} | float | continuous metadata (standardize beforehand) |
-| binary columns without a shared prefix | 0/1 | multi-hot fields |
-| binary columns `<field>_<value>` sharing a prefix | 0/1 | one-hot categorical fields; a `<field>_nan` column can mark a missing value |
+| Column(s) | Content |
+|---|---|
+| text column (`data.text_col`) | post text |
+| `<label prefix>_<positive>`, `<label prefix>_<negative>` (+ optional `<label prefix>_nan`) | one-hot self-reported stance; all zero / `_nan` = untagged |
+| `data.features.dense` | continuous features |
+| `data.features.multi_hot` | 0/1 features |
+| `<field>_<value>` for each field in `data.features.categorical` | one-hot categorical features; a `<field>_nan` column or an all-zero group means missing |
 
-Column types are inferred automatically (`finsent.data.infer_schema`) and
-saved to `outputs/<run>/schema.json` for every run.
+Columns not listed are ignored (and counted in `prepare_summary.json`).
+`scripts/make_synthetic_data.py` writes a file with this layout.
 
-## Optional
+## Prepared files (`paths.processed_dir`)
 
-* `exclude_post_ids`: CSV with a `post_id` column (0-based row number in the
-  posts file) listing posts removed during manual screening.
-* Term lists for the financial-term lexicon: FIBO ontology exports (JSON) and/or
-  CSV files with a `term` column.
-
-## Generated
-
-`data/processed/targets.parquet` — `post_id`, `split`, cleaned text, the three
-teacher scores and the ensemble `target`; `targets_summary.json` — PCA weights,
-explained variance, teacher correlations on the training split.
+| File | Content |
+|---|---|
+| `posts.parquet` | `post_id`, cleaned `text`, `stance` (1 / 0 / −1), features, categorical indices `cat__<field>`, `split` |
+| `vocab.json` | category names per field (index 0 = missing) |
+| `feature_info.json` | feature lists, cardinalities, train-split standardization statistics |
+| `prepare_summary.json` | row counts, label counts per split, missing rates, duplicate checks |
+| `targets.parquet` | teacher scores and weak targets (`build_targets.py`) |
+| `targets_summary.json` | PCA weights, teacher correlations, validation AUC of each teacher |

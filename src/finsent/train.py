@@ -1,4 +1,4 @@
-"""Training loop: dynamic padding, mixed precision, warmup schedule, early stopping."""
+"""Batching and training: length-bucketed batches, mixed precision, early stopping."""
 
 from __future__ import annotations
 
@@ -8,174 +8,325 @@ import time
 from dataclasses import dataclass, field
 
 import numpy as np
+import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset
-from transformers import PreTrainedTokenizerBase, get_linear_schedule_with_warmup
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Sampler
 
-from .data import MetadataMatrix
-from .evaluate import regression_metrics
-from .models import MultimodalSentimentRegressor
+from .data import UNLABELED, FeatureInfo, cat_col
+from .evaluate import auc_score
 from .utils import autocast_dtype
 
 LOGGER = logging.getLogger(__name__)
 
 
-class PostDataset(Dataset):
-    """Pre-tokenized posts (unpadded) + sparse metadata + targets."""
+# --------------------------------------------------------------------------- #
+# Arrays
+# --------------------------------------------------------------------------- #
+@dataclass
+class PostArrays:
+    """Column-oriented view of the posts that every batch is gathered from."""
 
-    def __init__(self, input_ids: list[list[int]], metadata: MetadataMatrix, targets: np.ndarray):
-        assert len(input_ids) == len(metadata) == len(targets), "text / metadata / target misaligned"
-        self.input_ids, self.metadata = input_ids, metadata
-        self.targets = targets.astype(np.float32)
+    post_id: np.ndarray
+    input_ids: list[np.ndarray]
+    lengths: np.ndarray
+    dense: np.ndarray        # float32 [N, n_dense] (raw; standardized inside the model)
+    multi: np.ndarray        # float32 [N, n_multi]
+    cat: np.ndarray          # int64   [N, n_fields], 0 = missing
+    weak: np.ndarray         # float32 [N], teacher-ensemble target (nan if absent)
+    stance: np.ndarray       # int8    [N], 1 / 0 / -1 (unlabeled)
 
     def __len__(self) -> int:
-        return len(self.targets)
+        return len(self.post_id)
 
-    def __getitem__(self, i: int) -> int:
-        return i  # the collator gathers whole batches at once
+    @classmethod
+    def build(cls, posts: pd.DataFrame, info: FeatureInfo, input_ids: list[list[int]],
+              weak: np.ndarray | None = None) -> "PostArrays":
+        n = len(posts)
+        ids = [np.asarray(x, dtype=np.int32) for x in input_ids]
+        return cls(
+            post_id=posts["post_id"].to_numpy(),
+            input_ids=ids,
+            lengths=np.fromiter((len(x) for x in ids), dtype=np.int32, count=n),
+            dense=posts[info.dense].to_numpy(np.float32) if info.dense else np.zeros((n, 0), np.float32),
+            multi=posts[info.multi_hot].to_numpy(np.float32) if info.multi_hot else np.zeros((n, 0), np.float32),
+            cat=posts[[cat_col(f) for f in info.categorical]].to_numpy(np.int64) if info.categorical
+            else np.zeros((n, 0), np.int64),
+            weak=np.full(n, np.nan, np.float32) if weak is None else weak.astype(np.float32),
+            stance=posts["stance"].to_numpy(np.int8),
+        )
+
+
+class LengthBucketSampler(Sampler[list[int]]):
+    """Yields batches of similar-length posts.
+
+    Training: shuffle, cut into mega-batches of ``bucket_mult`` batches, sort
+    each by length, split into batches and shuffle the batch order. Batches
+    stay random across epochs but need far less padding than random batching.
+    Evaluation (``shuffle=False``): globally sorted by length.
+    """
+
+    def __init__(self, idx: np.ndarray, lengths: np.ndarray, batch_size: int, shuffle: bool,
+                 seed: int = 0, bucket_mult: int = 50):
+        self.idx, self.lengths = np.asarray(idx), lengths
+        self.batch_size, self.shuffle, self.seed, self.mult = batch_size, shuffle, seed, bucket_mult
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return math.ceil(len(self.idx) / self.batch_size)
+
+    def __iter__(self):
+        bs = self.batch_size
+        if not self.shuffle:
+            order = self.idx[np.argsort(self.lengths[self.idx], kind="stable")]
+            for s in range(0, len(order), bs):
+                yield order[s:s + bs].tolist()
+            return
+        rng = np.random.default_rng(self.seed + self.epoch)
+        perm = rng.permutation(self.idx)
+        batches = []
+        for s in range(0, len(perm), bs * self.mult):
+            mega = perm[s:s + bs * self.mult]
+            mega = mega[np.argsort(self.lengths[mega], kind="stable")]
+            batches += [mega[i:i + bs] for i in range(0, len(mega), bs)]
+        for j in rng.permutation(len(batches)):
+            yield batches[j].tolist()
 
 
 @dataclass
 class Collator:
-    """Gathers a batch by index: pads text to the batch max and densifies metadata in one call."""
-
-    dataset: PostDataset
-    tokenizer: PreTrainedTokenizerBase
+    arrays: PostArrays
+    pad_id: int = 0
+    with_text: bool = True
 
     def __call__(self, idx: list[int]) -> dict[str, torch.Tensor]:
-        idx_arr = np.asarray(idx)
-        text = self.tokenizer.pad({"input_ids": [self.dataset.input_ids[i] for i in idx]}, return_tensors="pt")
-        return {
-            "input_ids": text["input_ids"],
-            "attention_mask": text["attention_mask"],
-            "metadata": torch.from_numpy(self.dataset.metadata.rows(idx_arr)),
-            "target": torch.from_numpy(self.dataset.targets[idx_arr]),
+        a, i = self.arrays, np.asarray(idx)
+        batch = {
+            "idx": torch.from_numpy(i),
+            "dense": torch.from_numpy(a.dense[i]),
+            "multi": torch.from_numpy(a.multi[i]),
+            "cat": torch.from_numpy(a.cat[i]),
+            "weak": torch.from_numpy(a.weak[i]),
+            "stance": torch.from_numpy(a.stance[i].astype(np.float32)),
         }
+        if self.with_text:
+            L = int(a.lengths[i].max())
+            ids = np.full((len(i), L), self.pad_id, dtype=np.int64)
+            mask = np.zeros((len(i), L), dtype=np.int64)
+            for r, j in enumerate(i):
+                n = a.lengths[j]
+                ids[r, :n] = a.input_ids[j]
+                mask[r, :n] = 1
+            batch["input_ids"] = torch.from_numpy(ids)
+            batch["attention_mask"] = torch.from_numpy(mask)
+        return batch
 
 
+def make_loader(arrays: PostArrays, idx: np.ndarray, batch_size: int, shuffle: bool, seed: int,
+                pad_id: int, with_text: bool, num_workers: int = 2) -> DataLoader:
+    sampler = LengthBucketSampler(idx, arrays.lengths, batch_size, shuffle, seed)
+    return DataLoader(_IndexDataset(arrays), batch_sampler=sampler,
+                      collate_fn=Collator(arrays, pad_id, with_text), num_workers=num_workers,
+                      pin_memory=torch.cuda.is_available(), persistent_workers=num_workers > 0)
+
+
+class _IndexDataset(torch.utils.data.Dataset):
+    """Index-only dataset: the collator gathers whole batches from the arrays."""
+
+    def __init__(self, arrays: PostArrays):
+        self.n = len(arrays)
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, i: int) -> int:
+        return i
+
+
+# --------------------------------------------------------------------------- #
+# Training
+# --------------------------------------------------------------------------- #
 @dataclass
 class TrainConfig:
-    epochs: int = 5
-    batch_size: int = 32
-    eval_batch_size: int = 128
-    encoder_lr: float = 5e-5      # LoRA adapters
-    head_lr: float = 1e-3         # autoencoder + regression head
+    epochs: int = 3
+    batch_size: int = 64
+    eval_batch_size: int = 256
+    encoder_lr: float = 5e-5
+    head_lr: float = 1e-3
     weight_decay: float = 0.01
     warmup_ratio: float = 0.06
-    recon_alpha: float = 0.1      # total loss = MSE + alpha * reconstruction
+    recon_alpha: float = 0.1
+    min_steps: int = 0
     max_grad_norm: float = 1.0
     patience: int = 2
     num_workers: int = 2
-    seed: int = 42
-    log_every: int = 100
+    log_every: int = 200
     extra: dict = field(default_factory=dict)
-
-
-def make_loader(ds: PostDataset, tok, batch_size: int, shuffle: bool, num_workers: int, seed: int = 0) -> DataLoader:
-    g = torch.Generator().manual_seed(seed)
-    return DataLoader(
-        ds, batch_size=batch_size, shuffle=shuffle, generator=g, collate_fn=Collator(ds, tok),
-        num_workers=num_workers, pin_memory=torch.cuda.is_available(), persistent_workers=num_workers > 0,
-    )
-
-
-def _param_groups(model: MultimodalSentimentRegressor, cfg: TrainConfig) -> list[dict]:
-    enc, rest = [], []
-    for name, p in model.named_parameters():
-        if p.requires_grad:
-            (enc if name.startswith("text_encoder.") else rest).append(p)
-    groups = [{"params": rest, "lr": cfg.head_lr, "weight_decay": cfg.weight_decay}]
-    if enc:
-        groups.append({"params": enc, "lr": cfg.encoder_lr, "weight_decay": cfg.weight_decay})
-    return groups
 
 
 def _to(batch: dict, device: torch.device) -> dict:
     return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
 
+def _param_groups(model: torch.nn.Module, cfg: TrainConfig) -> list[dict]:
+    enc, rest = [], []
+    for name, p in model.named_parameters():
+        if p.requires_grad:
+            (enc if name.startswith("text.") else rest).append(p)
+    groups = [{"params": rest, "lr": cfg.head_lr, "weight_decay": cfg.weight_decay}]
+    if enc:
+        groups.append({"params": enc, "lr": cfg.encoder_lr, "weight_decay": cfg.weight_decay})
+    return groups
+
+
+def objective_loss(model, out: torch.Tensor, batch: dict) -> torch.Tensor:
+    if model.objective == "weak":
+        return F.mse_loss(out.float(), batch["weak"])
+    return F.binary_cross_entropy_with_logits(out.float(), batch["stance"])
+
+
 @torch.inference_mode()
-def predict(model, loader: DataLoader, device: torch.device) -> tuple[np.ndarray, np.ndarray]:
+def predict(model, arrays: PostArrays, idx: np.ndarray, device: torch.device, batch_size: int = 256,
+            pad_id: int = 0, num_workers: int = 2) -> np.ndarray:
+    """Scores for ``idx`` in the same order as ``idx`` (batches are length-sorted internally)."""
     model.eval()
     amp = autocast_dtype(device)
-    preds, targets = [], []
+    loader = make_loader(arrays, idx, batch_size, False, 0, pad_id, model.use_text, num_workers)
+    pos = {int(j): k for k, j in enumerate(idx)}
+    out = np.empty(len(idx), dtype=np.float32)
     for batch in loader:
         b = _to(batch, device)
         with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
-            pred, _, _ = model(b["metadata"], b["input_ids"], b["attention_mask"])
-        preds.append(pred.float().cpu())
-        targets.append(b["target"].cpu())
-    return torch.cat(preds).numpy(), torch.cat(targets).numpy()
+            s, _ = model(b, with_recon=False)
+        for j, v in zip(batch["idx"].tolist(), s.float().cpu().numpy()):
+            out[pos[j]] = v
+    return out
 
 
-def train(
-    model: MultimodalSentimentRegressor,
-    train_loader: DataLoader,
-    val_loader: DataLoader,
-    cfg: TrainConfig,
-    device: torch.device,
-) -> tuple[MultimodalSentimentRegressor, list[dict]]:
-    """Train with AdamW + linear warmup/decay; keep the weights with the best val MSE."""
+def validation_score(model, arrays: PostArrays, val_idx: np.ndarray, device, cfg: TrainConfig,
+                     pad_id: int) -> tuple[float, dict]:
+    """Higher is better. Weak objective: -MSE to the ensemble target (no labels used).
+    Supervised objective: AUC on labeled validation posts."""
+    s = predict(model, arrays, val_idx, device, cfg.eval_batch_size, pad_id, cfg.num_workers)
+    if model.objective == "weak":
+        mse = float(np.nanmean((s - arrays.weak[val_idx]) ** 2))
+        return -mse, {"val_mse": mse}
+    y = arrays.stance[val_idx]
+    m = y != UNLABELED
+    auc = auc_score(y[m], s[m])
+    return auc, {"val_auc": auc}
+
+
+def trainable_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Trained parameters plus metadata buffers -- a few MB instead of the frozen backbone."""
+    keep = {n for n, p in model.named_parameters() if p.requires_grad}
+    keep |= {n for n, _ in model.named_buffers() if n.startswith("metadata.")}
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if k in keep}
+
+
+def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, cfg: TrainConfig,
+        device: torch.device, seed: int, pad_id: int = 0) -> tuple[torch.nn.Module, list[dict]]:
+    """AdamW (separate LRs for adapters vs. new layers), linear warmup/decay, gradient clipping,
+    mixed precision, early stopping on the validation criterion; restores the best checkpoint.
+
+    Training length is ``max(epochs * len(loader), min_steps)`` optimizer steps with ``epochs``
+    evenly spaced validations, so tiny label fractions still get a comparable number of updates.
+    """
     model.to(device)
+    loader = make_loader(arrays, train_idx, cfg.batch_size, True, seed, pad_id, model.use_text, cfg.num_workers)
+    total = max(cfg.epochs * len(loader), cfg.min_steps, 1)
+    n_evals = max(cfg.epochs, 1)
+    eval_at = set(np.linspace(total / n_evals, total, n_evals).round().astype(int).tolist())
     opt = torch.optim.AdamW(_param_groups(model, cfg))
-    total_steps = cfg.epochs * len(train_loader)
-    sched = get_linear_schedule_with_warmup(opt, math.ceil(cfg.warmup_ratio * total_steps), total_steps)
+    sched = _linear_warmup(opt, math.ceil(cfg.warmup_ratio * total), total)
     amp = autocast_dtype(device)
     scaler = torch.amp.GradScaler("cuda", enabled=amp is torch.float16)
 
-    best_mse, best_state, bad_epochs, history = math.inf, None, 0, []
-    for epoch in range(1, cfg.epochs + 1):
-        model.train()
-        t0, run_mse, run_rec, n = time.time(), 0.0, 0.0, 0
-        for step, batch in enumerate(train_loader, 1):
-            b = _to(batch, device)
-            with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
-                pred, recon, _ = model(b["metadata"], b["input_ids"], b["attention_mask"])
-            mse = torch.nn.functional.mse_loss(pred.float(), b["target"])
-            loss = mse + cfg.recon_alpha * recon
+    def batches():
+        epoch = 0
+        while True:
+            epoch += 1
+            loader.batch_sampler.set_epoch(epoch)
+            yield from loader
 
-            opt.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-            scaler.step(opt)
-            scaler.update()
-            sched.step()
-
-            bs = b["target"].size(0)
-            run_mse += mse.item() * bs
-            run_rec += recon.detach().item() * bs
-            n += bs
-            if cfg.log_every and step % cfg.log_every == 0:
-                LOGGER.info("epoch %d step %d/%d | mse %.4f | recon %.4f",
-                            epoch, step, len(train_loader), run_mse / n, run_rec / n)
-
-        val_pred, val_true = predict(model, val_loader, device)
-        val = regression_metrics(val_true, val_pred)
-        rec = {"epoch": epoch, "train_mse": run_mse / n, "train_recon": run_rec / n,
-               "seconds": time.time() - t0, **{f"val_{k}": v for k, v in val.items()}}
-        history.append(rec)
-        LOGGER.info("epoch %d | train mse %.4f | val mse %.4f | val R2 %.4f | %.0fs",
-                    epoch, rec["train_mse"], val["mse"], val["r2"], rec["seconds"])
-
-        if val["mse"] < best_mse - 1e-6:
-            best_mse, bad_epochs = val["mse"], 0
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        else:
-            bad_epochs += 1
-            if bad_epochs >= cfg.patience:
-                LOGGER.info("Early stopping after epoch %d (best val mse %.4f)", epoch, best_mse)
+    best, best_state, bad, history = -math.inf, None, 0, []
+    t0, n, run_obj, run_rec = time.time(), 0, 0.0, 0.0
+    model.train()
+    for step, batch in enumerate(batches(), 1):
+        b = _to(batch, device)
+        with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
+            out, recon = model(b, with_recon=cfg.recon_alpha > 0)
+        obj = objective_loss(model, out, b)
+        loss = obj + cfg.recon_alpha * recon.float()
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+        scaler.step(opt)
+        scaler.update()
+        sched.step()
+        bs = b["idx"].numel()
+        n += bs
+        run_obj += obj.item() * bs
+        run_rec += recon.item() * bs
+        if cfg.log_every and step % cfg.log_every == 0:
+            LOGGER.info("step %d/%d | %s loss %.4f | recon %.4f | %.0f posts/s", step, total,
+                        model.objective, run_obj / n, run_rec / n, n / (time.time() - t0))
+        if step in eval_at:
+            score, val = validation_score(model, arrays, val_idx, device, cfg, pad_id)
+            rec = {"step": step, "epoch": step / len(loader), "train_objective": run_obj / n,
+                   "train_recon": run_rec / n, "posts_per_sec": n / (time.time() - t0), **val}
+            history.append(rec)
+            LOGGER.info("eval | %s", {k: round(v, 4) for k, v in rec.items()})
+            if score > best + 1e-6:
+                best, bad, best_state = score, 0, trainable_state(model)
+            else:
+                bad += 1
+            if bad >= cfg.patience:
+                LOGGER.info("Early stopping at step %d", step)
                 break
-
+            t0, n, run_obj, run_rec = time.time(), 0, 0.0, 0.0
+            model.train()
+        if step >= total:
+            break
     if best_state is not None:
-        model.load_state_dict(best_state)
+        model.load_state_dict(best_state, strict=False)
     return model, history
 
 
-def trainable_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
-    """Only parameters that were trained (LoRA adapters, autoencoder, head): a few MB, not the full backbone."""
-    keep = {n for n, p in model.named_parameters() if p.requires_grad}
-    return {k: v.cpu() for k, v in model.state_dict().items() if k in keep}
+def _linear_warmup(opt, warmup: int, total: int):
+    def f(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / max(1, warmup)
+        return max(0.0, (total - step) / max(1, total - warmup))
+    return torch.optim.lr_scheduler.LambdaLR(opt, f)
 
 
-__all__ = ["PostDataset", "Collator", "TrainConfig", "make_loader", "train", "predict", "trainable_state_dict"]
+def pretrain_metadata(model, arrays: PostArrays, idx: np.ndarray, epochs: int, device: torch.device,
+                      batch_size: int = 512, lr: float = 1e-3, seed: int = 0) -> list[float]:
+    """Self-supervised pretraining of the metadata autoencoder alone (no text, no labels)."""
+    ae = model.metadata.to(device)
+    opt = torch.optim.AdamW(ae.parameters(), lr=lr, weight_decay=0.01)
+    rng = np.random.default_rng(seed)
+    losses = []
+    for epoch in range(epochs):
+        ae.train()
+        perm = rng.permutation(idx)
+        tot, n = 0.0, 0
+        for s in range(0, len(perm), batch_size):
+            j = perm[s:s + batch_size]
+            dense = torch.from_numpy(arrays.dense[j]).to(device)
+            multi = torch.from_numpy(arrays.multi[j]).to(device)
+            cat = torch.from_numpy(arrays.cat[j]).to(device)
+            _, loss, _ = ae(dense, multi, cat)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            tot += loss.item() * len(j)
+            n += len(j)
+        losses.append(tot / n)
+        LOGGER.info("metadata pretraining epoch %d | recon %.4f", epoch + 1, losses[-1])
+    return losses

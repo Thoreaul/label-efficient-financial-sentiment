@@ -1,159 +1,182 @@
 # Multimodal Sentiment Modeling of Financial Social Media
 
-Measuring investor sentiment on StockTwits by fusing **what a post says** (a
-LoRA-tuned FinBERT encoder) with **who posts it and about what** (user and
-asset metadata compressed by an autoencoder), trained against an ensemble
-sentiment target built from three off-the-shelf models. The pipeline also
-covers the topics and entities discussed in the posts (LDA, BERTopic, BERT NER).
+How well can investor sentiment on StockTwits be *measured* from what a post
+says, and does knowing who posted it and about what help? This repository
+trains FinBERT-based models with and without user/asset metadata, under weak
+supervision from off-the-shelf sentiment models and under direct supervision
+from investors' own bullish/bearish tags, and evaluates every method against
+those self-reported tags on the same held-out posts.
 
-> **Status:** research in progress. Developed in summer 2025 as a
-> research assistant project at the School of Finance, Shanghai University of
-> Finance and Economics (advisor: Prof. Han Ma). The exploratory notebooks
-> were refactored into this package and released in December 2026.
+> **Status:** research in progress. Developed in summer 2025 as a research
+> assistant project at the School of Finance, Shanghai University of Finance
+> and Economics (advisor: Prof. Han Ma). The exploratory notebooks were
+> refactored into this package and released in December 2026; the experimental
+> protocol was redesigned at that point (see [Changes from the exploratory version](#changes-from-the-exploratory-version)).
 
----
+## Research questions
+
+1. **Weak supervision.** A student trained only on a label-free teacher ensemble
+   (Twitter-RoBERTa, FinBERT, VADER) over unlabeled posts — does it recover
+   investors' self-reported stance as well as, or better than, its teachers?
+2. **Metadata.** Does user and asset metadata improve sentiment measurement
+   beyond the text, under weak and under direct supervision, and for which
+   kinds of users?
+3. **Label efficiency.** How much does weak pretraining help when only a small
+   fraction of posts carries a self-reported label?
+
+## Data
+
+A private collection of StockTwits posts (not included). Each post has its
+text, user and asset metadata (continuous activity counts, multi-hot fields,
+categorical fields), and — for a minority of posts — the poster's own
+bullish/bearish tag. The tag is used **only** as an evaluation label and as the
+target of the supervised methods; it is split off during preparation and can
+never enter the model inputs (enforced in code and by tests). The data has no
+user identifiers or timestamps, which constrains the splits (see Limitations).
 
 ## Pipeline
 
 ```
- StockTwits posts                 text ─┬─► Twitter-RoBERTa ─┐
- text + user/asset metadata             ├─► FinBERT ─────────┼─► PCA weights (train split) ─► ensemble target ŷ ∈ [-1, 1]
-                                        └─► VADER ───────────┘
-            │
-            ├── text ─────► FinBERT + LoRA (q, k, v) ──► [CLS] (768) ─┐
-            │                                                         ├─► LayerNorm ─► MLP ─► tanh ─► ŝ
-            └── metadata ─► autoencoder (d → 512 → 128) ────► z (128) ┘
+ raw CSV ──prepare_data──► posts.parquet: text · stance (+1 / 0 / unlabeled) · features · split
                                   │
-                                  └─► decoder ─► masked reconstruction loss
-
- loss = MSE(ŝ, ŷ) + α · L_recon      
+ teachers (zero-shot) ─┬─ Twitter-RoBERTa ─┐
+                       ├─ FinBERT ─────────┼─ PCA weights (train split) ─► weak target ∈ [-1, 1]
+                       └─ VADER ───────────┘
+ model
+   text ──────► FinBERT + LoRA (q, k, v) ─► [CLS] ───────────────┐
+                                                                 ├─► LayerNorm ─► MLP ─► score
+   metadata ──► embeddings + MLP ─► z ──► decoder ─► masked      │
+               (denoising autoencoder)   reconstruction loss     │
+                                    └────────────────────────────┘
+ objectives
+   weak        MSE(tanh(score), weak target)  on all training posts      + α · L_recon
+   supervised  BCE(score, self-reported stance) on labeled training posts + α · L_recon
+   two-stage   weak, then supervised from the weak checkpoint (same seed)
 ```
 
-## Method
+## Methods compared
 
-**Data.** One row per post: the post text plus numeric user and asset
-metadata of three kinds — standardized continuous features, multi-hot fields
-and one-hot categorical fields. Column types are inferred automatically.
-Posts with weak or ambiguous sentiment were screened out by hand; their ids can
-be passed through `data.exclude_post_ids`. Text is cleaned in vectorized pandas
-operations (HTML entities, empty-field artifacts, whitespace); tickers,
-mentions and hashtags are kept. The dataset itself is not public.
+| Family | Methods |
+|---|---|
+| Zero-shot teachers | Twitter-RoBERTa, FinBERT, VADER |
+| Label-free ensembles | mean, PCA-weighted (the weak target) |
+| Label-using baselines | logistic regression stacked on the teacher scores; TF-IDF (word + char n-grams) + logistic regression |
+| Weak supervision | metadata only · text · text + metadata |
+| Supervised | metadata only · text · text + metadata |
+| Two-stage | text · text + metadata |
+| Ablations | no reconstruction loss · no input masking · autoencoder pretrained on training metadata |
 
-**Leakage-safe splits.** Train / validation / test (80/10/10) are assigned by
-hashing the normalized post text. StockTwits contains many exact duplicates
-(bots, cross-posting); hashing sends every copy to the same split, so no
-held-out post is ever seen during training. Text, metadata and target always
-come from the same row (joined on `post_id` and checked).
+Every method is scored by the same function on the same posts.
 
-**Ensemble sentiment target.** Each teacher yields a continuous score in
-[-1, 1]: the expected polarity `Σ_c p(c|x)·s(c)` for
-[Twitter-RoBERTa](https://huggingface.co/cardiffnlp/twitter-roberta-base-sentiment)
-and [FinBERT](https://huggingface.co/ProsusAI/finbert) (label order read from
-each model's config), and the `compound` score for VADER. The three are
-combined with the first principal component of their covariance, rescaled to
-sum to one — the direction along which the teachers agree most. The PCA is
-fit on the training split only; mixed-sign loadings (teachers disagreeing in
-direction) raise an error instead of silently producing an invalid target.
+## Evaluation protocol
 
-**Model.** `MultimodalSentimentRegressor` (`src/finsent/models.py`):
+* **Splits.** Train / validation / test = 70 / 10 / 20, assigned by hashing the
+  normalized text so that duplicate posts never straddle splits.
+* **Test metric.** AUC for bullish vs. bearish on test posts with a
+  self-reported tag; macro-F1 and balanced accuracy at the threshold that
+  maximizes macro-F1 on validation posts (tags are imbalanced). Agreement with
+  the teacher ensemble (Spearman) on all test posts.
+* **Model selection.** Early stopping on validation MSE to the weak target for
+  weak methods (no labels used) and on validation AUC for supervised methods.
+  The test split is used once, for reporting.
+* **Uncertainty.** Five seeds for the main comparison (three for label
+  efficiency and ablations), reported as mean ± s.d.; 95% bootstrap intervals;
+  paired bootstrap tests for the key differences, computed on seed-averaged
+  scores over the same test posts.
+* **No leakage by construction.** Label columns are rejected if listed as
+  features; teacher-ensemble weights and feature standardization are fit on the
+  training split; label fractions are class-stratified subsamples of the
+  training split only.
 
-* *Text:* FinBERT with LoRA adapters (r = 16, α = 32, dropout 0.05) on the
-  query/key/value projections; only the adapters are trained.
-* *Metadata:* an autoencoder whose 128-d latent code enters the fusion head;
-  the decoder is trained jointly under a **masked reconstruction loss** matched
-  to each block — MSE for continuous features; class-balanced BCE for multi-hot
-  fields (positives and negatives averaged under separate masks, so sparse
-  positives are not drowned out and a trivial "all ones" output is still
-  penalized); and categorical cross-entropy for each one-hot group, with rows
-  where the group is missing masked out. All groups are evaluated in one
-  batched gather instead of a loop.
-* *Fusion:* `LayerNorm → Linear → GELU → Dropout → Linear → tanh`, matching
-  the target's range.
+## Results
 
-**Training.** AdamW with separate learning rates for the LoRA adapters and the
-randomly initialized autoencoder/head, linear warmup and decay, gradient
-clipping, mixed precision (bf16 where supported, fp16 with loss scaling
-otherwise), early stopping on validation MSE, and fixed seeds. Only trainable
-weights (adapters, autoencoder, head) are checkpointed.
-
-**Evaluation.** MSE, MAE, R², Pearson and Spearman correlation against the
-ensemble target on held-out posts, with 95% percentile-bootstrap intervals,
-plus a train-mean baseline. `--no-text` / `--no-metadata` run the single-modality
-ablations with the same splits and target.
-
-**Topics and entities.** LDA (multicore, with c_v coherence) and BERTopic
-(UMAP + HDBSCAN on pre-computed sentence embeddings), mean ensemble sentiment
-per topic, BERT NER (`dslim/bert-base-NER`), and a financial-term lexicon built
-from the FIBO ontology matched with a trie.
+`scripts/aggregate.py` writes all tables and figures to
+[`results/RESULTS.md`](results/RESULTS.md) (aggregate statistics only).
 
 ## Efficiency
 
 | Step | Implementation |
 |---|---|
-| Teacher scoring | Tokenize once, sort by length, pad each batch only to its own maximum; fp16/bf16 inference under `torch.inference_mode`; expected polarity as one `softmax(logits) @ s` per batch |
-| VADER | Pure-Python scorer parallelized over a process pool |
-| Metadata | High-dimensional binary block stored as a sparse CSR matrix and densified per mini-batch instead of a dense float tensor for the whole corpus |
-| Training batches | Dynamic padding in the collator; pinned memory and background workers |
-| Reconstruction loss | All one-hot groups in one padded `gather` + `log_softmax` |
-| Bootstrap CIs | Resampled indices as a `[B, n]` matrix; metrics computed for a block of resamples at once |
-| Fuzzy keyword filter | `rapidfuzz.process.cdist` (C++, all cores) over the post × keyword matrix instead of a Python sliding window |
-| Lexicon matching | Trie-based FlashText, linear in post length regardless of lexicon size |
-
-## Results
-
-Produced by `scripts/train.py` with `configs/default.yaml` and written to
-`outputs/<run>/metrics.json`.
-
-| Model | Test MSE | Test MAE | Test R² | Pearson r |
-|---|---|---|---|---|
-| Train-mean baseline | | | | |
-| Metadata only | | | | |
-| Text only (FinBERT + LoRA) | | | | |
-| Text + metadata | | | | |
+| Data preparation | The wide CSV is streamed in chunks; every one-hot group becomes one integer index, shrinking thousands of columns to a handful |
+| Metadata encoder | Embedding lookups instead of one-hot matrix products |
+| Teacher scoring | Tokenize once, sort by length, pad each batch to its own maximum; fp16/bf16 inference; expected polarity as one `softmax(logits) @ s` per batch |
+| VADER | Process pool |
+| Training | Length-bucketed batches (shuffled mega-batches sorted by length), dynamic padding, mixed precision, LoRA (~0.8% of the backbone trainable), cached tokenization |
+| Inference | Globally length-sorted batches, results scattered back to input order |
+| Bootstrap | Resamples as `[B, n]` matrices; AUC via vectorized rank statistics |
+| Experiment runner | Resumable: finished runs are skipped, so the plan survives notebook disconnects |
 
 ## Usage
 
 ```bash
 pip install -e ".[analysis,dev]"
-
-# data/raw/posts.csv: see data/README.md for the expected format
-python scripts/build_targets.py --config configs/default.yaml        # targets.parquet + PCA weights
-python scripts/train.py         --config configs/default.yaml        # full model
-python scripts/train.py         --config configs/default.yaml --no-metadata --output-dir outputs/text_only
-python scripts/train.py         --config configs/default.yaml --no-text     --output-dir outputs/metadata_only
-python scripts/analyze_topics_entities.py --config configs/default.yaml \
-    --fibo-json data/raw/fibo_terms.json --term-csv data/raw/terms.csv
+pytest                                   # offline, CPU, tiny random models (~30 s)
 ```
 
-On Kaggle, attach the dataset, enable a GPU, `pip install -e .` from a clone of
-this repository, and point `data.posts_csv` at `/kaggle/input/...`.
-
-Tests run offline on CPU with tiny randomly initialized BERT models:
+Smoke test of the whole pipeline on synthetic data with the same layout:
 
 ```bash
-pytest
+python scripts/make_synthetic_data.py --out data/synthetic/posts.csv
+for s in prepare_data build_targets run_baselines run_all aggregate; do
+  python scripts/$s.py --config configs/synthetic.yaml; done
 ```
+
+On the real data (column names live in a private, git-ignored
+`configs/local.yaml`; see `configs/local.example.yaml`):
+
+```bash
+python scripts/prepare_data.py   --config configs/local.yaml   # CPU, once
+python scripts/build_targets.py  --config configs/local.yaml   # GPU
+python scripts/run_baselines.py  --config configs/local.yaml
+python scripts/run_all.py        --config configs/local.yaml   # all stages; resumable
+python scripts/aggregate.py      --config configs/local.yaml
+python scripts/analyze_topics.py --config configs/local.yaml --methods weak_text weak_multimodal
+```
+
+`notebooks/colab.ipynb` runs steps 1–4 on a Colab GPU, reading the prepared
+data from and writing outputs to Google Drive.
 
 ## Repository layout
 
 ```
-configs/default.yaml           all hyperparameters and paths
+configs/      default.yaml (methods, plan, hyperparameters) · synthetic.yaml · local.example.yaml
 src/finsent/
-  data.py                      cleaning, metadata schema, sparse metadata, hashed splits
-  labeling.py                  teacher scoring (batched GPU / process pool), PCA ensemble weights
-  models.py                    LoRA FinBERT encoder, metadata autoencoder, masked reconstruction loss, fusion head
-  train.py                     dataset/collator, training loop, prediction
-  evaluate.py                  metrics, vectorized bootstrap, prediction plot
-  topics.py                    LDA, BERTopic
-  ner.py                       NER, FIBO lexicon, fuzzy keyword filter
-scripts/                       build_targets.py, train.py, analyze_topics_entities.py
-tests/                         unit and end-to-end tests
+  data.py         chunked preparation, label separation, categorical indices, hashed splits
+  labeling.py     teacher scoring (length-bucketed GPU batches, process pool), PCA weights
+  models.py       metadata denoising autoencoder, LoRA FinBERT encoder, sentiment model
+  train.py        bucketed batching, training loop, metadata pretraining, prediction
+  baselines.py    stacked teachers, TF-IDF + logistic regression
+  evaluate.py     AUC / macro-F1 / thresholds, bootstrap and paired bootstrap
+  experiment.py   one run = (method, label fraction, seed) -> metrics + predictions
+  report.py       results tables, paired tests, label-efficiency and subgroup analyses
+  topics.py, ner.py   topic models and entity tools used in the analysis
+  synthetic.py    synthetic data with the real layout
+scripts/      prepare_data · build_targets · run_baselines · run_experiment · run_all · aggregate · analyze_topics
+tests/        unit tests and an end-to-end test of every script
+notebooks/    colab.ipynb
 ```
 
-## Data
+## Changes from the exploratory version
 
-The dataset used in this project is not public and is not included here;
-`data/README.md` describes the input format the code expects.
+The 2025 notebooks regressed a FinBERT + metadata model on the teacher
+ensemble and evaluated it only against that ensemble. Reviewing them for
+release surfaced problems that the current protocol fixes:
+
+* the self-reported stance was part of the metadata inputs (label leakage);
+* the metadata reconstruction loss only scored active entries, so predicting
+  every entry as active minimized it;
+* there was no evaluation against an independent label, no baselines, a
+  single seed, and the ensemble weights were fit on all posts.
+
+Numbers from the exploratory version are therefore not reported.
+
+## Limitations
+
+* Without user identifiers or timestamps, splits cannot be made by user or by
+  time; a model may partly recognize a user's writing style or profile.
+* Self-reported tags exist only for posts whose authors chose to tag them,
+  which may be more clearly opinionated than untagged posts.
+* Results are for one platform and period.
 
 ## License
 

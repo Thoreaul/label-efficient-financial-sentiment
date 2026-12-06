@@ -1,0 +1,20 @@
+# Copy to configs/local.yaml (git-ignored) and fill in the real column names.
+# Keep the private dataset's schema out of the public repository.
+extends: default.yaml
+
+paths:
+  processed_dir: data/processed
+  output_dir: outputs
+  results_dir: results
+
+data:
+  posts_csv: ~/path/to/posts.csv
+  text_col: full_body
+  label: {prefix: <stance field>, positive: Bullish, negative: Bearish}
+  features:
+    dense: [<continuous columns>]
+    multi_hot: [<0/1 columns>]
+    categorical: [<one-hot field prefixes>]
+
+report:
+  subgroups: [<categorical fields to break results down by>]

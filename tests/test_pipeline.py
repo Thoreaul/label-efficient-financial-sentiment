@@ -1,68 +1,66 @@
-"""End-to-end smoke test of the training pipeline on a tiny random BERT."""
+"""End-to-end: synthetic CSV -> prepare -> targets -> baselines -> all planned runs -> report."""
 
-import numpy as np
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
 import pytest
-import torch
-from sklearn.metrics import mean_squared_error, r2_score
-from transformers import AutoTokenizer
+import yaml
 
-from finsent.data import assign_splits, build_metadata_matrix, clean_text, infer_schema
-from finsent.evaluate import bootstrap_ci, regression_metrics
-from finsent.models import MultimodalSentimentRegressor
-from finsent.train import PostDataset, TrainConfig, make_loader, predict, train, trainable_state_dict
+from finsent.synthetic import make_synthetic_posts
 
-from conftest import make_posts
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def _loaders(tok, df, y, schema, bs=16):
-    meta = build_metadata_matrix(df, schema)
-    ids = tok(df["full_body"].tolist(), truncation=True, max_length=32)["input_ids"]
-    split = assign_splits(df["full_body"], 0.2, 0.2)
-    out = {}
-    for s in ("train", "val", "test"):
-        idx = np.flatnonzero(split == s)
-        out[s] = make_loader(PostDataset([ids[i] for i in idx], meta.subset(idx), y[idx]), tok, bs,
-                             shuffle=s == "train", num_workers=0)
-    return out
+def _run(script, cfg):
+    r = subprocess.run([sys.executable, str(ROOT / "scripts" / script), "--config", str(cfg)],
+                       capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-6000:]
+    return r
 
 
-@pytest.mark.parametrize("use_text,use_metadata", [(True, True), (True, False), (False, True)])
-def test_training_runs_and_learns(tiny_dirs, use_text, use_metadata):
-    torch.manual_seed(0)
-    df = make_posts(160)
-    df["full_body"] = clean_text(df["full_body"])
-    # target depends on both modalities so either branch can learn something
-    y = np.tanh(0.5 * df["num_a"].to_numpy() + df["full_body"].str.contains("bull").to_numpy() - 0.3)
-    y = y.astype(np.float32)
-    schema = infer_schema(df)
-    tok = AutoTokenizer.from_pretrained(tiny_dirs["encoder"])
-    loaders = _loaders(tok, df, y, schema)
+@pytest.mark.slow
+def test_full_pipeline_on_synthetic_data(tmp_path, tiny_dirs):
+    csv = tmp_path / "posts.csv"
+    make_synthetic_posts(500, seed=4).to_csv(csv, index=False)
+    cfg = yaml.safe_load((ROOT / "configs" / "synthetic.yaml").read_text())
+    cfg["extends"] = str(ROOT / "configs" / "default.yaml")
+    cfg["paths"] = {"processed_dir": str(tmp_path / "proc"), "output_dir": str(tmp_path / "out"),
+                    "results_dir": str(tmp_path / "results")}
+    cfg["data"]["posts_csv"] = str(csv)
+    cfg["labels"] = {"teacher_models": {"roberta": tiny_dirs["classifier"], "finbert": tiny_dirs["classifier"]},
+                     "batch_size": 64, "max_length": 32}
+    cfg["model"] = {"text_model": tiny_dirs["encoder"], "max_length": 32, "latent_dim": 8, "ae_hidden_dim": 16,
+                    "head_hidden_dim": 8, "lora": {"r": 2, "alpha": 4}}
+    cfg["train"] = {"epochs": 1, "batch_size": 32, "num_workers": 0, "log_every": 0}
+    cfg["sup_train"] = None
+    for m in ("sup_text", "sup_multimodal", "twostage_text"):
+        cfg.setdefault("methods", {})[m] = {**yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())
+                                            ["methods"][m], "train": {"epochs": 1, "min_steps": 4}}
+    p = tmp_path / "cfg.yaml"
+    p.write_text(yaml.safe_dump(cfg))
 
-    model = MultimodalSentimentRegressor(schema, text_model=tiny_dirs["encoder"], latent_dim=8, ae_hidden_dim=16,
-                                         head_hidden_dim=16, lora={"r": 4, "alpha": 8},
-                                         use_text=use_text, use_metadata=use_metadata)
-    cfg = TrainConfig(epochs=6, batch_size=16, num_workers=0, head_lr=5e-3, encoder_lr=5e-3, patience=10, log_every=0)
-    model, history = train(model, loaders["train"], loaders["val"], cfg, torch.device("cpu"))
+    _run("prepare_data.py", p)
+    proc = pd.read_parquet(tmp_path / "proc" / "posts.parquet")
+    assert not any(c.startswith("stance_") for c in proc.columns)
+    _run("build_targets.py", p)
+    _run("run_baselines.py", p)
+    _run("run_all.py", p)
+    _run("aggregate.py", p)
 
-    assert len(history) == 6
-    assert history[-1]["train_mse"] < history[0]["train_mse"]
-    pred, true = predict(model, loaders["test"], torch.device("cpu"))
-    assert np.all(np.abs(pred) <= 1)
-    m = regression_metrics(true, pred)
-    assert np.isfinite(list(v for v in m.values())).all()
-
-    sd = trainable_state_dict(model)
-    if use_text:
-        assert any("lora_" in k for k in sd) and not any("word_embeddings" in k for k in sd)
-
-
-def test_metrics_match_sklearn_and_ci_brackets_estimate():
-    rng = np.random.default_rng(0)
-    y = rng.uniform(-1, 1, 500)
-    p = 0.8 * y + 0.1 * rng.normal(size=500)
-    m = regression_metrics(y, p)
-    assert abs(m["mse"] - mean_squared_error(y, p)) < 1e-12
-    assert abs(m["r2"] - r2_score(y, p)) < 1e-12
-    ci = bootstrap_ci(y, p, n_boot=500)
-    for k in ("mse", "r2", "pearson"):
-        assert ci[k][0] <= m[k] <= ci[k][1]
+    md = (tmp_path / "results" / "RESULTS.md").read_text()
+    for name in ("Weak · text + metadata", "Weak → supervised · text", "TF-IDF + LR (labels)"):
+        assert name in md
+    runs = list((tmp_path / "out" / "runs").glob("*/frac*/seed*/metrics.json"))
+    assert len(runs) >= 12
+    assert (tmp_path / "results" / "figures" / "label_efficiency.png").exists()
+    assert (tmp_path / "results" / "subgroups.csv").exists()
+    # results directory holds only aggregates -- no per-post data
+    for f in (tmp_path / "results").rglob("*"):
+        assert f.suffix in {".md", ".csv", ".png", ".json", ""}
+    sub = pd.read_csv(tmp_path / "results" / "summary.csv")
+    assert {"auc_mean", "f1_mean"} <= set(sub.columns)
+    # rerunning the plan does nothing (resume)
+    r = _run("run_all.py", p)
+    assert "0 remaining" in r.stderr + r.stdout

@@ -1,40 +1,39 @@
-"""Data loading, text cleaning, metadata schema inference and leakage-safe splits.
+"""Data preparation: raw wide CSV -> compact, leakage-safe post table.
 
-The input table has one row per post: a ``full_body`` text column plus
-numeric metadata columns that are either continuous (already standardized),
-multi-hot, or one-hot encoded as ``<field>_<value>``.
+The raw export has one row per post: a text column plus thousands of metadata
+columns, most of them one-hot encodings ``<field>_<value>`` of a handful of
+categorical fields. One of those one-hot groups is the poster's own
+self-reported stance (bullish / bearish / none). That group is the *label*:
+it is split off here and can never reach the model inputs.
+
+The compact table stores each categorical field as one integer index
+(0 = missing), which shrinks the data by ~2-3 orders of magnitude and lets the
+model use embeddings instead of multiplying thousands of one-hot columns.
 """
 
 from __future__ import annotations
 
 import html
 import logging
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
 
 LOGGER = logging.getLogger(__name__)
 
-TEXT_COL = "full_body"
+MISSING_SUFFIXES = ("nan", "None", "")     # one-hot columns that encode "value missing"
+UNLABELED = -1
 
 
 # --------------------------------------------------------------------------- #
-# Text cleaning
+# Text
 # --------------------------------------------------------------------------- #
 def clean_text(texts: pd.Series) -> pd.Series:
-    """Vectorized cleaning of StockTwits post bodies.
-
-    * decodes HTML entities (``I&#39;m`` -> ``I'm``, ``&amp;`` -> ``&``);
-    * removes a trailing literal ``nan`` left when an empty field is
-      concatenated to the text (``"... OK with that. nan"``);
-    * collapses whitespace.
-
-    Tickers (``$AAPL``), mentions and hashtags are kept: they carry signal for
-    the sentiment models.
-    """
+    """Vectorized cleaning: HTML entities, a trailing literal ``nan`` left by
+    concatenating an empty field, and whitespace. Tickers, mentions and
+    hashtags are kept."""
     s = texts.fillna("").astype(str)
     s = s.map(html.unescape)
     s = s.str.replace(r"(?:\s+|^)nan\s*$", "", regex=True)
@@ -43,161 +42,182 @@ def clean_text(texts: pd.Series) -> pd.Series:
 
 
 # --------------------------------------------------------------------------- #
-# Metadata schema
+# Schema
 # --------------------------------------------------------------------------- #
 @dataclass
-class MetadataSchema:
-    """Column layout of the metadata block.
+class DataSpec:
+    """Which raw columns are text, label and features (from the config)."""
 
-    The binary block is stored as ``multi_hot`` columns followed by the
-    concatenation of all one-hot groups, in the order of ``one_hot_groups``.
-    """
-
-    dense_cols: list[str]
-    multi_hot_cols: list[str]
-    one_hot_groups: dict[str, list[str]] = field(default_factory=dict)
-
-    @property
-    def binary_cols(self) -> list[str]:
-        cols = list(self.multi_hot_cols)
-        for group in self.one_hot_groups.values():
-            cols.extend(group)
-        return cols
-
-    @property
-    def n_dense(self) -> int:
-        return len(self.dense_cols)
-
-    @property
-    def n_multi_hot(self) -> int:
-        return len(self.multi_hot_cols)
-
-    @property
-    def n_binary(self) -> int:
-        return len(self.binary_cols)
-
-    @property
-    def input_dim(self) -> int:
-        return self.n_dense + self.n_binary
-
-    def group_slices(self) -> list[tuple[int, int]]:
-        """[start, end) of every one-hot group inside the *binary* block."""
-        slices, start = [], self.n_multi_hot
-        for group in self.one_hot_groups.values():
-            slices.append((start, start + len(group)))
-            start += len(group)
-        return slices
-
-    def to_dict(self) -> dict:
-        return {
-            "dense_cols": self.dense_cols,
-            "multi_hot_cols": self.multi_hot_cols,
-            "one_hot_groups": self.one_hot_groups,
-        }
+    text_col: str
+    label_prefix: str
+    label_positive: str
+    label_negative: str
+    dense: list[str]
+    multi_hot: list[str]
+    categorical: list[str]                  # one-hot groups ``<field>_<value>``
+    exclude_prefixes: list[str] = field(default_factory=list)
 
     @classmethod
-    def from_dict(cls, d: dict) -> "MetadataSchema":
-        return cls(d["dense_cols"], d["multi_hot_cols"], d["one_hot_groups"])
+    def from_config(cls, cfg: dict) -> "DataSpec":
+        d = cfg["data"]
+        spec = cls(
+            text_col=d.get("text_col", "full_body"),
+            label_prefix=d["label"]["prefix"],
+            label_positive=d["label"]["positive"],
+            label_negative=d["label"]["negative"],
+            dense=list(d["features"].get("dense") or []),
+            multi_hot=list(d["features"].get("multi_hot") or []),
+            categorical=list(d["features"].get("categorical") or []),
+            exclude_prefixes=list(d.get("exclude_prefixes") or []),
+        )
+        spec.check_no_leakage()
+        return spec
 
-
-def infer_schema(df: pd.DataFrame, text_col: str = TEXT_COL) -> MetadataSchema:
-    """Infer dense / multi-hot / one-hot columns from values and names.
-
-    * dense: numeric columns whose values are not all in {0, 1};
-    * one-hot group: >= 2 binary columns sharing a ``prefix_`` whose row sums
-      never exceed 1 (e.g. ``color_red``, ``color_blue``, ...);
-    * multi-hot: every other binary column.
-    """
-    meta = df.drop(columns=[text_col])
-    values = meta.to_numpy(dtype=np.float32, na_value=0.0)
-    is_binary = np.all((values == 0) | (values == 1), axis=0)
-
-    dense_cols = [c for c, b in zip(meta.columns, is_binary) if not b]
-    binary_cols = [c for c, b in zip(meta.columns, is_binary) if b]
-
-    by_prefix: dict[str, list[str]] = {}
-    for c in binary_cols:
-        if "_" in c:
-            by_prefix.setdefault(c.split("_", 1)[0], []).append(c)
-
-    one_hot_groups: dict[str, list[str]] = {}
-    grouped: set[str] = set()
-    for prefix, cols in by_prefix.items():
-        if len(cols) < 2:
-            continue
-        row_sums = meta[cols].fillna(0).to_numpy().sum(axis=1)
-        if row_sums.max() <= 1:
-            one_hot_groups[prefix] = cols
-            grouped.update(cols)
-        else:
-            LOGGER.warning("Prefix %r has rows with >1 active column; treating as multi-hot.", prefix)
-
-    multi_hot_cols = [c for c in binary_cols if c not in grouped]
-    schema = MetadataSchema(dense_cols, multi_hot_cols, one_hot_groups)
-    LOGGER.info(
-        "Schema: %d dense, %d multi-hot, %d one-hot groups (%d columns) -> input dim %d",
-        schema.n_dense, schema.n_multi_hot, len(one_hot_groups), len(grouped), schema.input_dim,
-    )
-    return schema
+    def check_no_leakage(self) -> None:
+        """The label group must not appear among the features under any name."""
+        lp = self.label_prefix + "_"
+        bad = [c for c in self.dense + self.multi_hot if c.startswith(lp) or c == self.label_prefix]
+        bad += [f for f in self.categorical if f == self.label_prefix]
+        if bad:
+            raise ValueError(f"Label columns listed as features: {bad}")
 
 
 @dataclass
-class MetadataMatrix:
-    """Dense block (float32) + binary block kept sparse (CSR) until batching.
+class FeatureInfo:
+    """What the model needs to know about the prepared metadata."""
 
-    A wide, sparse binary block is orders of magnitude smaller as CSR than as
-    dense float32, so it is densified one mini-batch at a time.
+    dense: list[str]
+    multi_hot: list[str]
+    categorical: list[str]
+    cardinalities: list[int]                # per categorical field, incl. index 0 = missing
+    dense_mean: list[float] = field(default_factory=list)
+    dense_std: list[float] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "FeatureInfo":
+        return cls(**d)
+
+
+def cat_col(f: str) -> str:
+    return f"cat__{f}"
+
+
+def resolve_groups(header: list[str], spec: DataSpec) -> tuple[dict[str, list[str]], list[str]]:
+    """Map every categorical field to its one-hot columns; report unaccounted columns."""
+    groups = {f: [c for c in header if c.startswith(f + "_")] for f in spec.categorical}
+    empty = [f for f, cols in groups.items() if not cols]
+    if empty:
+        raise KeyError(f"No one-hot columns found for categorical fields {empty}")
+    missing = [c for c in spec.dense + spec.multi_hot + [spec.text_col] if c not in header]
+    if missing:
+        raise KeyError(f"Columns missing from the CSV: {missing}")
+    label_cols = [c for c in header if c.startswith(spec.label_prefix + "_")]
+    for c in (f"{spec.label_prefix}_{spec.label_positive}", f"{spec.label_prefix}_{spec.label_negative}"):
+        if c not in header:
+            raise KeyError(f"Label column {c!r} not found")
+    used = set(spec.dense) | set(spec.multi_hot) | {spec.text_col} | set(label_cols)
+    used |= {c for cols in groups.values() for c in cols}
+    excluded = {c for c in header if any(c.startswith(p) for p in spec.exclude_prefixes)}
+    unaccounted = [c for c in header if c not in used and c not in excluded]
+    overlap = [c for c in label_cols if c in {x for cols in groups.values() for x in cols}]
+    if overlap:
+        raise ValueError(f"Label columns also matched a feature group: {overlap[:5]}")
+    return groups, unaccounted
+
+
+def _encode_group(block: np.ndarray, missing_pos: np.ndarray) -> np.ndarray:
+    """One-hot block [n, k] -> index in 1..k' (0 = missing / no active column).
+
+    ``missing_pos`` marks columns that encode a missing value; they map to 0 and
+    are excluded from the vocabulary, so indices are 1..(k - n_missing).
     """
-
-    dense: np.ndarray        # [N, n_dense] float32
-    binary: sp.csr_matrix    # [N, n_binary] float32, 0/1
-
-    def __len__(self) -> int:
-        return self.dense.shape[0]
-
-    def rows(self, idx: np.ndarray) -> np.ndarray:
-        """Densify the given rows into one [len(idx), input_dim] float32 array."""
-        return np.hstack([self.dense[idx], self.binary[idx].toarray()]).astype(np.float32, copy=False)
-
-    def subset(self, idx: np.ndarray) -> "MetadataMatrix":
-        return MetadataMatrix(self.dense[idx], self.binary[idx])
+    s = block.sum(axis=1)
+    if s.max(initial=0) > 1:
+        raise ValueError("A one-hot group has rows with more than one active column")
+    remap = np.zeros(block.shape[1] + 1, dtype=np.int32)          # position+1 -> vocab index
+    remap[1:][~missing_pos] = np.arange(1, (~missing_pos).sum() + 1)
+    pos = block.argmax(axis=1) + 1
+    pos[s == 0] = 0
+    return remap[pos]
 
 
-def build_metadata_matrix(df: pd.DataFrame, schema: MetadataSchema) -> MetadataMatrix:
-    dense = df[schema.dense_cols].to_numpy(dtype=np.float32, na_value=0.0) if schema.dense_cols \
-        else np.zeros((len(df), 0), dtype=np.float32)
-    binary = sp.csr_matrix(df[schema.binary_cols].to_numpy(dtype=np.float32, na_value=0.0))
-    return MetadataMatrix(dense=dense, binary=binary)
+def prepare_posts(csv_path: str | Path, spec: DataSpec, chunksize: int = 4000,
+                  nrows: int | None = None) -> tuple[pd.DataFrame, dict[str, list[str]], dict]:
+    """Stream the wide CSV in chunks and build the compact table.
+
+    Returns (posts, vocab, summary). ``posts`` has ``post_id`` (0-based row in
+    the CSV), ``text``, ``stance`` (1 bullish, 0 bearish, -1 unlabeled), the
+    dense and multi-hot features, and one ``cat__<field>`` index per
+    categorical field. Peak memory is one chunk, not the whole file.
+    """
+    header = list(pd.read_csv(csv_path, nrows=0).columns)
+    groups, unaccounted = resolve_groups(header, spec)
+    if unaccounted:
+        LOGGER.warning("%d columns are neither features, label nor excluded and will be ignored: %s",
+                       len(unaccounted), unaccounted[:10])
+    pos_col = f"{spec.label_prefix}_{spec.label_positive}"
+    neg_col = f"{spec.label_prefix}_{spec.label_negative}"
+    vocab = {f: [c[len(f) + 1:] for c in cols if c[len(f) + 1:] not in MISSING_SUFFIXES]
+             for f, cols in groups.items()}
+    missing_pos = {f: np.array([c[len(f) + 1:] in MISSING_SUFFIXES for c in cols]) for f, cols in groups.items()}
+
+    usecols = [spec.text_col, pos_col, neg_col, *spec.dense, *spec.multi_hot,
+               *[c for cols in groups.values() for c in cols]]
+    dtypes = {c: np.float32 for c in usecols if c != spec.text_col}
+    dtypes[spec.text_col] = str
+
+    parts, offset = [], 0
+    reader = pd.read_csv(csv_path, usecols=usecols, dtype=dtypes, chunksize=chunksize, nrows=nrows)
+    for chunk in reader:
+        n = len(chunk)
+        pos = chunk[pos_col].fillna(0).to_numpy()
+        neg = chunk[neg_col].fillna(0).to_numpy()
+        if np.any((pos > 0) & (neg > 0)):
+            raise ValueError("A post is labeled both bullish and bearish")
+        out = {
+            "post_id": np.arange(offset, offset + n, dtype=np.int64),
+            "text": clean_text(chunk[spec.text_col]).to_numpy(),
+            "stance": np.where(pos > 0, 1, np.where(neg > 0, 0, UNLABELED)).astype(np.int8),
+        }
+        for c in spec.dense:
+            out[c] = chunk[c].fillna(0).to_numpy(np.float32)
+        for c in spec.multi_hot:
+            out[c] = (chunk[c].fillna(0).to_numpy() > 0).astype(np.uint8)
+        for f, cols in groups.items():
+            out[cat_col(f)] = _encode_group(chunk[cols].fillna(0).to_numpy(np.float32), missing_pos[f])
+        parts.append(pd.DataFrame(out))
+        offset += n
+    posts = pd.concat(parts, ignore_index=True)
+
+    n0 = len(posts)
+    posts = posts[posts["text"].str.len() > 0].reset_index(drop=True)
+    summary = {
+        "rows_in_csv": int(offset),
+        "rows_kept": int(len(posts)),
+        "rows_dropped_empty_text": int(n0 - len(posts)),
+        "labeled": {"bullish": int((posts["stance"] == 1).sum()), "bearish": int((posts["stance"] == 0).sum()),
+                    "unlabeled": int((posts["stance"] == UNLABELED).sum())},
+        "n_dense": len(spec.dense),
+        "n_multi_hot": len(spec.multi_hot),
+        "categorical_cardinality": {f: len(v) for f, v in vocab.items()},
+        "missing_rate": {f: float((posts[cat_col(f)] == 0).mean()) for f in groups},
+        "raw_columns_ignored": len(unaccounted),
+    }
+    return posts, vocab, summary
 
 
 # --------------------------------------------------------------------------- #
-# Loading and splitting
+# Splits
 # --------------------------------------------------------------------------- #
-def load_posts(path: str | Path, nrows: int | None = None, text_col: str = TEXT_COL) -> pd.DataFrame:
-    """Read the post table, clean the text and drop empty posts.
-
-    Text and metadata always come from the *same* rows, so they stay aligned.
-    A ``post_id`` column records the original row number for traceability.
-    """
-    df = pd.read_csv(path, nrows=nrows, low_memory=False)
-    if text_col not in df.columns:
-        raise KeyError(f"Column {text_col!r} not found in {path}")
-    df.insert(0, "post_id", np.arange(len(df)))
-    df[text_col] = clean_text(df[text_col])
-    n0 = len(df)
-    df = df[df[text_col].str.len() > 0].reset_index(drop=True)
-    LOGGER.info("Loaded %d posts (%d empty after cleaning dropped)", len(df), n0 - len(df))
-    return df
-
-
-def assign_splits(
-    texts: pd.Series, val_frac: float = 0.1, test_frac: float = 0.1, salt: str = "finsent"
-) -> np.ndarray:
+def assign_splits(texts: pd.Series, val_frac: float = 0.1, test_frac: float = 0.2,
+                  salt: str = "finsent") -> np.ndarray:
     """Deterministic train/val/test assignment by hashing the normalized text.
 
-    Hashing (rather than a random permutation) puts exact duplicates -- common
-    on StockTwits because of bots and cross-posts -- into the same split, so
-    the held-out set never contains a post the model was trained on.
+    Exact duplicates (bots, cross-posts) always land in the same split, so the
+    held-out set never contains a post that was trained on.
     """
     norm = texts.str.lower().str.replace(r"\s+", " ", regex=True).str.strip()
     h = pd.util.hash_pandas_object(salt + norm, index=False).to_numpy(dtype=np.uint64)
@@ -206,3 +226,29 @@ def assign_splits(
     split[u < test_frac] = "test"
     split[(u >= test_frac) & (u < test_frac + val_frac)] = "val"
     return split
+
+
+def feature_info(posts: pd.DataFrame, spec: DataSpec, vocab: dict[str, list[str]],
+                 train_mask: np.ndarray | None = None) -> FeatureInfo:
+    """Dense-feature standardization statistics are estimated on the training split only."""
+    m = train_mask if train_mask is not None else np.ones(len(posts), bool)
+    dense = posts.loc[m, spec.dense].to_numpy(np.float64) if spec.dense else np.zeros((m.sum(), 0))
+    return FeatureInfo(
+        dense=list(spec.dense), multi_hot=list(spec.multi_hot), categorical=list(spec.categorical),
+        cardinalities=[len(vocab[f]) + 1 for f in spec.categorical],
+        dense_mean=dense.mean(0).tolist() if dense.size else [],
+        dense_std=np.maximum(dense.std(0), 1e-6).tolist() if dense.size else [],
+    )
+
+
+def label_subsample(stance: np.ndarray, idx: np.ndarray, frac: float, seed: int) -> np.ndarray:
+    """Deterministic class-stratified subsample of the labeled posts in ``idx``."""
+    if frac >= 1.0:
+        return idx[stance[idx] != UNLABELED]
+    rng = np.random.default_rng(seed)
+    keep = []
+    for cls in (0, 1):
+        c = idx[stance[idx] == cls]
+        k = max(1, int(round(frac * len(c))))
+        keep.append(rng.choice(c, size=k, replace=False))
+    return np.sort(np.concatenate(keep))

@@ -1,6 +1,10 @@
-"""Step 1: clean posts, assign splits, score with the three teachers, fit PCA weights on train.
+"""Step 1 (GPU): teacher scores for every post and the label-free ensemble targets.
 
-    python scripts/build_targets.py --config configs/default.yaml
+    python scripts/build_targets.py --config configs/local.yaml
+
+Writes targets.parquet (post_id, roberta, finbert, vader, target_pca,
+target_mean) and targets_summary.json. PCA weights are fit on the training
+split only; no self-reported labels are used here.
 """
 
 from __future__ import annotations
@@ -12,7 +16,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from finsent.data import TEXT_COL, assign_splits, load_posts
+from finsent.data import UNLABELED
+from finsent.evaluate import auc_score
 from finsent.labeling import TEACHERS, fit_pca_weights, score_with_classifier, score_with_vader
 from finsent.utils import get_device, load_config, save_json, set_seed, setup_logging
 
@@ -21,49 +26,42 @@ LOGGER = logging.getLogger("build_targets")
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="configs/default.yaml")
+    ap.add_argument("--config", required=True)
     args = ap.parse_args()
     cfg = load_config(args.config)
     setup_logging()
     set_seed(cfg["seed"])
-    out_dir = Path(cfg["labels"]["out_dir"])
-    out_dir.mkdir(parents=True, exist_ok=True)
+    pdir = Path(cfg["paths"]["processed_dir"])
+    posts = pd.read_parquet(pdir / "posts.parquet", columns=["post_id", "text", "split", "stance"])
+    texts = posts["text"].tolist()
 
-    df = load_posts(cfg["data"]["posts_csv"], nrows=cfg["data"]["nrows"])
-    excl = cfg["data"].get("exclude_post_ids")
-    if excl:
-        # post_ids removed by hand during manual screening (weak / ambiguous sentiment)
-        drop = set(pd.read_csv(excl)["post_id"])
-        df = df[~df["post_id"].isin(drop)].reset_index(drop=True)
-        LOGGER.info("Excluded %d manually screened posts", len(drop))
-    df["split"] = assign_splits(df[TEXT_COL], cfg["data"]["val_frac"], cfg["data"]["test_frac"])
-    LOGGER.info("Split sizes: %s", df["split"].value_counts().to_dict())
-    texts = df[TEXT_COL].tolist()
-
-    device = get_device()
     lab = cfg["labels"]
     model_ids = {**TEACHERS, **(lab.get("teacher_models") or {})}
+    device = get_device()
+    scores = pd.DataFrame({"post_id": posts["post_id"]})
     for name in lab["teachers"]:
-        LOGGER.info("Scoring with %s", name)
+        LOGGER.info("Scoring %d posts with %s", len(texts), name)
         if name == "vader":
-            df[name] = score_with_vader(texts)
+            scores[name] = score_with_vader(texts)
         else:
-            df[name] = score_with_classifier(texts, model_ids[name], lab["batch_size"], lab["max_length"], device)
+            scores[name] = score_with_classifier(texts, model_ids[name], lab["batch_size"], lab["max_length"], device)
 
     names = lab["teachers"]
-    train = df["split"] == "train"
-    weights = fit_pca_weights(df.loc[train, names].to_numpy(np.float64), names)
-    df["target"] = weights.combine(df[names].to_numpy(np.float64)).astype(np.float32)
-    LOGGER.info("PCA weights %s (PC1 explains %.1f%%)",
-                dict(zip(names, np.round(weights.weights, 3))), 100 * weights.explained_variance_ratio)
+    train = (posts["split"] == "train").to_numpy()
+    S = scores[names].to_numpy(np.float64)
+    w = fit_pca_weights(S[train], names)
+    scores["target_pca"] = w.combine(S).astype(np.float32)
+    scores["target_mean"] = S.mean(axis=1).astype(np.float32)
 
-    corr = df.loc[train, names].corr(method="pearson").round(4)
-    save_json({"pca": weights.to_dict(),
-               "teacher_correlation_train": corr.to_dict(),
-               "split_sizes": df["split"].value_counts().to_dict()},
-              out_dir / "targets_summary.json")
-    df[["post_id", "split", TEXT_COL, *names, "target"]].to_parquet(out_dir / "targets.parquet", index=False)
-    LOGGER.info("Wrote %s", out_dir / "targets.parquet")
+    # diagnostics only (labels are not used to build the targets)
+    st = posts["stance"].to_numpy()
+    va = (posts["split"] == "val").to_numpy() & (st != UNLABELED)
+    diag = {c: auc_score(st[va], scores[c].to_numpy()[va]) for c in [*names, "target_pca", "target_mean"]}
+    save_json({"pca": w.to_dict(), "teacher_correlation_train": scores.loc[train, names].corr().round(4).to_dict(),
+               "val_auc_vs_self_reported": diag}, pdir / "targets_summary.json")
+    scores.to_parquet(pdir / "targets.parquet", index=False)
+    LOGGER.info("PCA weights %s (PC1 %.1f%%); val AUC %s", dict(zip(names, np.round(w.weights, 3))),
+                100 * w.explained_variance_ratio, {k: round(v, 3) for k, v in diag.items()})
 
 
 if __name__ == "__main__":

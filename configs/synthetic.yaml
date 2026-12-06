@@ -1,0 +1,41 @@
+# Smoke test on synthetic data (scripts/make_synthetic_data.py); same layout as the real export.
+extends: default.yaml
+
+paths:
+  processed_dir: data/synthetic/processed
+  output_dir: outputs/synthetic
+  results_dir: outputs/synthetic/results
+
+data:
+  posts_csv: data/synthetic/posts.csv
+  text_col: full_body
+  label: {prefix: stance, positive: Bullish, negative: Bearish}
+  features:
+    dense: [num_a, num_b, num_c]
+    multi_hot: [flag_one, flag_two, flag_three]
+    categorical: [ticker, level, style]
+  splits: {val: 0.15, test: 0.25}
+
+train:
+  epochs: 1
+
+plan:
+  seeds: [0]
+  label_fracs: [0.25, 1.0]
+  stages:
+    main:
+      methods: [weak_text, weak_multimodal, sup_text, sup_multimodal, twostage_text]
+    label_efficiency:
+      methods: [sup_text, twostage_text]
+      label_fracs: [0.25]
+      n_seeds: 1
+    ablations:
+      methods: [weak_multimodal_norecon]
+      n_seeds: 1
+
+eval:
+  n_boot: 200
+
+report:
+  subgroups: [level]
+  min_subgroup_n: 20
