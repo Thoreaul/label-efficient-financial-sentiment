@@ -21,6 +21,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 # Arrays
+@dataclass
 class PostArrays:
     """Column-oriented view of the posts that every batch is gathered from."""
 
