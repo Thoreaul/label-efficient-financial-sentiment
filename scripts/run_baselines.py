@@ -6,6 +6,8 @@
 * ensemble_pca / ensemble_mean   label-free combinations (the weak targets themselves)
 * stacked_teachers   logistic regression on the three teacher scores (uses labels)
 * tfidf_lr           TF-IDF + logistic regression on self-reported labels, at every label fraction/seed
+* meta_lr            logistic regression on the metadata alone (same fractions/seeds)
+* tfidf_meta_lr      TF-IDF + metadata in one logistic regression (same fractions/seeds)
 """
 
 from __future__ import annotations
@@ -15,10 +17,10 @@ import logging
 
 import numpy as np
 
-from finsent.baselines import stacked_teachers, tfidf_logreg
-from finsent.data import label_subsample
-from finsent.experiment import evaluate_scores, load_prepared, run_dir, write_run
-from finsent.utils import load_config, setup_logging
+from finsent.baselines import linear_logreg, metadata_matrix, stacked_teachers
+from finsent.data import FeatureInfo, label_subsample
+from finsent.experiment import evaluate_scores, load_prepared, paths, run_dir, write_run
+from finsent.utils import load_config, load_json, setup_logging
 
 LOGGER = logging.getLogger("run_baselines")
 
@@ -52,14 +54,18 @@ def main() -> None:
     save("stacked_teachers", s, extra=info)
 
     train_all = np.flatnonzero(split == "train")
+    info = FeatureInfo.from_dict(load_json(paths(cfg)["processed_dir"] / "feature_info.json"))
+    meta = metadata_matrix(df, info, split == "train")
+    variants = {"tfidf_lr": (df["text"], None), "meta_lr": (None, meta), "tfidf_meta_lr": (df["text"], meta)}
     plan = cfg["plan"]
-    for frac in plan["label_fracs"]:
-        for seed in (plan["seeds"] if frac < 1.0 else plan["seeds"][:1]):   # deterministic at frac=1
-            if (run_dir(cfg, "tfidf_lr", frac, seed) / "metrics.json").exists() and not args.force:
-                continue
-            idx = label_subsample(stance, train_all, frac, seed)
-            s, info = tfidf_logreg(df["text"], stance, split, idx, seed=seed)
-            save("tfidf_lr", s, frac, seed, info)
+    for method, (texts, m) in variants.items():
+        for frac in plan["label_fracs"]:
+            for seed in (plan["seeds"] if frac < 1.0 else plan["seeds"][:1]):   # deterministic at frac=1
+                if (run_dir(cfg, method, frac, seed) / "metrics.json").exists() and not args.force:
+                    continue
+                idx = label_subsample(stance, train_all, frac, seed)
+                s, extra = linear_logreg(texts, stance, split, idx, m, seed=seed)
+                save(method, s, frac, seed, extra)
 
 
 if __name__ == "__main__":

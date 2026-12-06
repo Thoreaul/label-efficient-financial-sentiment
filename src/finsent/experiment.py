@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .data import UNLABELED, FeatureInfo, label_subsample
+from .data import UNLABELED, FeatureInfo, assign_group_splits, label_subsample, pseudo_user_key
 from .evaluate import (bootstrap_metric_ci, choose_threshold, classification_metrics, regression_metrics)
 from .utils import get_device, git_commit, load_json, save_json, set_seed
 
@@ -38,6 +38,18 @@ def load_prepared(cfg: dict) -> tuple[pd.DataFrame, dict]:
     df = posts.merge(targets, on="post_id", how="inner", validate="one_to_one")
     if len(df) != len(posts):
         raise RuntimeError("targets.parquet does not cover every prepared post; rerun build_targets.py")
+    sp = (cfg.get("data") or {}).get("split") or {}
+    if sp.get("by", "text") == "pseudo_user":
+        # user-disjoint evaluation: re-split so that no (pseudo-)user appears in two splits
+        s = cfg["data"].get("splits", {"val": 0.1, "test": 0.2})
+        key = pseudo_user_key(df, sp["key"])
+        df["split_text"] = df["split"]
+        df["split"] = assign_group_splits(key, s["val"], s["test"])
+        crossing = df[df.duplicated("text", keep=False)].groupby("text")["split"].nunique().gt(1).sum()
+        LOGGER.info("pseudo-user split: %d users; split sizes %s; duplicate texts crossing splits: %d",
+                    key.nunique(), df["split"].value_counts().to_dict(), int(crossing))
+    elif sp.get("by", "text") != "text":
+        raise ValueError(f"Unknown split.by={sp.get('by')!r}")
     return df, load_json(pdir / "vocab.json")
 
 
@@ -107,7 +119,7 @@ def build_model(cfg: dict, m: dict, info: FeatureInfo):
     from .models import SentimentModel
 
     mc = cfg["model"]
-    lora = dict(mc["lora"])
+    lora = {**mc["lora"], **(m.get("lora") or {})}          # method-level overrides, e.g. full fine-tuning
     lora["target_modules"] = tuple(lora["target_modules"])
     return SentimentModel(
         info, text_model=mc["text_model"], use_text=m.get("text", True), use_metadata=m.get("metadata", False),

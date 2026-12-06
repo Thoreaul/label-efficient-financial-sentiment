@@ -246,3 +246,29 @@ def label_subsample(stance: np.ndarray, idx: np.ndarray, frac: float, seed: int)
         k = max(1, int(round(frac * len(c))))
         keep.append(rng.choice(c, size=k, replace=False))
     return np.sort(np.concatenate(keep))
+
+
+def pseudo_user_key(df: pd.DataFrame, fields: list[str]) -> pd.Series:
+    """Approximate author identity from profile fields that are constant per user.
+
+    The export has no user id, but profile counts (followers, statuses, ...)
+    are a per-user snapshot and, together with the categorical profile
+    fields, nearly identify the author. Posts with the same key are treated
+    as one (pseudo-)user.
+    """
+    missing = [f for f in fields if f not in df.columns]
+    if missing:
+        raise KeyError(f"pseudo-user key fields not in the prepared posts: {missing}")
+    return pd.Series(pd.util.hash_pandas_object(df[fields], index=False).to_numpy(), index=df.index)
+
+
+def assign_group_splits(groups: pd.Series, val_frac: float = 0.1, test_frac: float = 0.2,
+                        salt: str = "finsent-user") -> np.ndarray:
+    """Deterministic split in which every group (pseudo-user) falls entirely into one split."""
+    g = pd.Series(salt + groups.astype(str), index=groups.index)
+    h = pd.util.hash_pandas_object(g, index=False).to_numpy(dtype=np.uint64)
+    u = (h % np.uint64(1_000_000)).astype(np.float64) / 1_000_000.0
+    split = np.full(len(groups), "train", dtype=object)
+    split[u < test_frac] = "test"
+    split[(u >= test_frac) & (u < test_frac + val_frac)] = "val"
+    return split

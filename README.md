@@ -60,11 +60,12 @@ user identifiers or timestamps, which constrains the splits (see Limitations).
 |---|---|
 | Zero-shot teachers | Twitter-RoBERTa, FinBERT, VADER |
 | Label-free ensembles | mean, PCA-weighted (the weak target) |
-| Label-using baselines | logistic regression stacked on the teacher scores; TF-IDF (word + char n-grams) + logistic regression |
+| Label-using baselines | logistic regression stacked on the teacher scores; logistic regression on metadata; TF-IDF (word + char n-grams) + logistic regression, with and without metadata |
 | Weak supervision | metadata only · text · text + metadata |
 | Supervised | metadata only · text · text + metadata |
 | Two-stage | text · text + metadata |
 | Ablations | no reconstruction loss · no input masking · autoencoder pretrained on training metadata |
+| Tuning variants | LoRA learning rates 5e-5 / 2e-4 / 5e-4 (supervised and two-stage); full fine-tuning at 2e-5 / 5e-5 (supervised) |
 
 Every method is scored by the same function on the same posts.
 
@@ -79,6 +80,16 @@ Every method is scored by the same function on the same posts.
 * **Model selection.** Early stopping on validation MSE to the weak target for
   weak methods (no labels used) and on validation AUC for supervised methods.
   The test split is used once, for reporting.
+* **Comparable tuning budgets.** The linear baselines choose their
+  regularization strength on validation AUC; the neural models get the same
+  treatment: each supervised / two-stage model has a small family of
+  hyperparameter variants, and the variant with the best mean validation AUC is
+  the one reported.
+* **User-disjoint check.** The data has no user identifier, but profile fields
+  that are constant per author (profile categories and count snapshots)
+  approximately identify them. A second run re-splits by this pseudo-user key
+  so that no author appears in two splits, which tests whether gains from
+  metadata come from recognizing authors seen during training.
 * **Uncertainty.** Five seeds for the main comparison (three for label
   efficiency and ablations), reported as mean ± s.d.; 95% bootstrap intervals;
   paired bootstrap tests for the key differences, computed on seed-averaged
@@ -91,7 +102,8 @@ Every method is scored by the same function on the same posts.
 ## Results
 
 `scripts/aggregate.py` writes all tables and figures to
-[`results/RESULTS.md`](results/RESULTS.md) (aggregate statistics only).
+[`results/RESULTS.md`](results/RESULTS.md) (aggregate statistics only); the
+user-disjoint check writes to `results_user/`.
 
 ## Efficiency
 
@@ -172,8 +184,10 @@ Numbers from the exploratory version are therefore not reported.
 
 ## Limitations
 
-* Without user identifiers or timestamps, splits cannot be made by user or by
-  time; a model may partly recognize a user's writing style or profile.
+* Without user identifiers or timestamps, the user-disjoint split relies on a
+  pseudo-user key; an author whose profile counts changed between posts can map
+  to more than one key, so some author overlap may remain. No time-based split
+  is possible.
 * Self-reported tags exist only for posts whose authors chose to tag them,
   which may be more clearly opinionated than untagged posts.
 * Results are for one platform and period.

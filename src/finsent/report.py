@@ -28,6 +28,7 @@ def collect_runs(cfg: dict) -> pd.DataFrame:
         rows.append({
             "method": m["method"], "label_frac": m["label_frac"], "seed": m["seed"],
             "auc": t["auc"], "macro_f1": t["macro_f1"], "balanced_accuracy": t["balanced_accuracy"],
+            "val_auc": (m.get("val") or {}).get("auc"),
             "spearman_vs_ensemble": m["agreement_with_ensemble_test"].get("spearman"),
             "train_seconds": m.get("train_seconds"), "trainable_params": m.get("trainable_params"),
             "n_test_labeled": t["n"], "dir": str(f.parent),
@@ -38,7 +39,7 @@ def collect_runs(cfg: dict) -> pd.DataFrame:
 def summarize(runs: pd.DataFrame) -> pd.DataFrame:
     g = runs.groupby(["method", "label_frac"])
     out = g.agg(n_seeds=("seed", "nunique"),
-                auc_mean=("auc", "mean"), auc_sd=("auc", "std"),
+                auc_mean=("auc", "mean"), auc_sd=("auc", "std"), val_auc_mean=("val_auc", "mean"),
                 f1_mean=("macro_f1", "mean"), f1_sd=("macro_f1", "std"),
                 bacc_mean=("balanced_accuracy", "mean"),
                 spearman_mean=("spearman_vs_ensemble", "mean"),
@@ -46,8 +47,38 @@ def summarize(runs: pd.DataFrame) -> pd.DataFrame:
     return out.reset_index()
 
 
-def seed_averaged_scores(runs: pd.DataFrame, method: str, frac: float) -> pd.Series:
+def select_families(summary: pd.DataFrame, families: dict[str, list[str]],
+                    frac: float = 1.0) -> tuple[dict[str, str], pd.DataFrame]:
+    """For each family of hyperparameter variants, pick the variant with the best mean
+    *validation* AUC. The test split plays no role in the choice."""
+    selected, rows = {}, []
+    s = summary[summary["label_frac"] == frac].set_index("method")
+    for fam, variants in families.items():
+        avail = [v for v in variants if v in s.index]
+        if not avail:
+            continue
+        best = max(avail, key=lambda v: s.loc[v, "val_auc_mean"])
+        selected[fam] = best
+        for v in avail:
+            r = s.loc[v]
+            rows.append({"family": fam, "variant": v, "n_seeds": int(r.n_seeds), "val_auc_mean": r.val_auc_mean,
+                         "test_auc_mean": r.auc_mean, "selected": v == best})
+    return selected, pd.DataFrame(rows)
+
+
+def add_family_rows(summary: pd.DataFrame, selected: dict[str, str]) -> pd.DataFrame:
+    extra = []
+    for fam, v in selected.items():
+        r = summary[summary["method"] == v].copy()
+        r["method"] = fam
+        extra.append(r)
+    return pd.concat([summary, *extra], ignore_index=True) if extra else summary
+
+
+def seed_averaged_scores(runs: pd.DataFrame, method: str, frac: float,
+                         aliases: dict[str, str] | None = None) -> pd.Series:
     """Average each post's score over seeds (one ensemble prediction per method)."""
+    method = (aliases or {}).get(method, method)
     sel = runs[(runs["method"] == method) & (runs["label_frac"] == frac)]
     if sel.empty:
         raise KeyError(f"No runs for {method} at label_frac={frac}")
@@ -83,12 +114,24 @@ def build_report(cfg: dict) -> Path:
     if runs.empty:
         raise RuntimeError("No finished runs found")
     summary = summarize(runs)
+    selected, tuning = select_families(summary, rcfg.get("families") or {})
+    summary = add_family_rows(summary, selected)
     summary.to_csv(res_dir / "summary.csv", index=False)
-    labels = rcfg.get("labels", {})
+    labels = dict(rcfg.get("labels", {}))
+    for fam, v in selected.items():
+        labels[fam] = f"{labels.get(fam, fam)} [{v}]"
     md = ["# Results", "", "Test set: posts with a self-reported stance in the held-out split. "
           "AUC: bullish vs. bearish. Macro-F1 / balanced accuracy at the threshold that maximizes macro-F1 "
           "on validation posts. Mean ± s.d. over seeds.", ""]
     md += ["## Main comparison (all training labels)", "", markdown_table(summary, rcfg["main_table"], labels), ""]
+    if not tuning.empty:
+        tuning.to_csv(res_dir / "tuning.csv", index=False)
+        md += ["## Hyperparameter selection (by mean validation AUC)", "",
+               "| Family | Variant | Seeds | Val AUC | Test AUC | Selected |", "|---|---|---|---|---|---|"]
+        for _, r in tuning.iterrows():
+            md.append(f"| {r.family} | {r.variant} | {r.n_seeds} | {r.val_auc_mean:.4f} | {r.test_auc_mean:.4f} | "
+                      f"{'✓' if r.selected else ''} |")
+        md.append("")
 
     df, _ = load_prepared(cfg)
     test = df[(df["split"] == "test") & (df["stance"] != UNLABELED)].set_index("post_id")
@@ -98,8 +141,8 @@ def build_report(cfg: dict) -> Path:
     comps = []
     for a, b in rcfg.get("comparisons", []):
         try:
-            sa = seed_averaged_scores(runs, a, 1.0).reindex(test.index).to_numpy()
-            sb = seed_averaged_scores(runs, b, 1.0).reindex(test.index).to_numpy()
+            sa = seed_averaged_scores(runs, a, 1.0, selected).reindex(test.index).to_numpy()
+            sb = seed_averaged_scores(runs, b, 1.0, selected).reindex(test.index).to_numpy()
         except KeyError as e:
             LOGGER.warning("Skipping comparison %s vs %s: %s", a, b, e)
             continue
@@ -130,8 +173,9 @@ def build_report(cfg: dict) -> Path:
     vocab = load_json(paths(cfg)["processed_dir"] / "vocab.json")
     if sg_methods and sg_fields:
         rows = []
-        scores = {m: seed_averaged_scores(runs, m, 1.0).reindex(test.index).to_numpy()
-                  for m in sg_methods if not runs[(runs.method == m) & (runs.label_frac == 1.0)].empty}
+        scores = {m: seed_averaged_scores(runs, m, 1.0, selected).reindex(test.index).to_numpy()
+                  for m in sg_methods
+                  if not runs[(runs.method == selected.get(m, m)) & (runs.label_frac == 1.0)].empty}
         for f in sg_fields:
             col = test[cat_col(f)].to_numpy()
             names = ["(missing)"] + vocab[f]

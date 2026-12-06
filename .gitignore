@@ -10,7 +10,9 @@ __pycache__/
 data/*
 !data/README.md
 configs/local.yaml
+configs/local_user.yaml
 configs/colab.yaml
+configs/colab_user.yaml
 outputs/
 *.pt
 *.parquet

@@ -21,7 +21,8 @@ def _run(script, cfg):
 
 
 @pytest.mark.slow
-def test_full_pipeline_on_synthetic_data(tmp_path, tiny_dirs):
+@pytest.mark.parametrize("split_by_user", [False, True])
+def test_full_pipeline_on_synthetic_data(tmp_path, tiny_dirs, split_by_user):
     csv = tmp_path / "posts.csv"
     make_synthetic_posts(500, seed=4).to_csv(csv, index=False)
     cfg = yaml.safe_load((ROOT / "configs" / "synthetic.yaml").read_text())
@@ -35,9 +36,12 @@ def test_full_pipeline_on_synthetic_data(tmp_path, tiny_dirs):
                     "head_hidden_dim": 8, "lora": {"r": 2, "alpha": 4}}
     cfg["train"] = {"epochs": 1, "batch_size": 32, "num_workers": 0, "log_every": 0}
     cfg["sup_train"] = None
-    for m in ("sup_text", "sup_multimodal", "twostage_text"):
-        cfg.setdefault("methods", {})[m] = {**yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())
-                                            ["methods"][m], "train": {"epochs": 1, "min_steps": 4}}
+    default_methods = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())["methods"]
+    for m, spec in default_methods.items():
+        if spec["objective"] == "supervised":       # keep the tiny test fast
+            cfg.setdefault("methods", {})[m] = {**spec, "train": {**spec.get("train", {}), "epochs": 1, "min_steps": 4}}
+    if split_by_user:
+        cfg["data"]["split"] = {"by": "pseudo_user", "key": ["num_a", "cat__level"]}
     p = tmp_path / "cfg.yaml"
     p.write_text(yaml.safe_dump(cfg))
 
@@ -50,8 +54,14 @@ def test_full_pipeline_on_synthetic_data(tmp_path, tiny_dirs):
     _run("aggregate.py", p)
 
     md = (tmp_path / "results" / "RESULTS.md").read_text()
-    for name in ("Weak · text + metadata", "Weak → supervised · text", "TF-IDF + LR (labels)"):
-        assert name in md
+    for name in ("Weak · text + metadata", "Weak → supervised · text", "TF-IDF + LR (labels)",
+                 "TF-IDF + metadata LR (labels)", "Metadata LR (labels)", "Supervised · text, tuned [",
+                 "Hyperparameter selection"):
+        assert name in md, name
+    tuning = pd.read_csv(tmp_path / "results" / "tuning.csv")
+    sel = tuning[tuning.selected & (tuning.family == "sup_text_tuned")]
+    fam = tuning[tuning.family == "sup_text_tuned"]
+    assert len(sel) == 1 and sel.val_auc_mean.iloc[0] == fam.val_auc_mean.max()
     runs = list((tmp_path / "out" / "runs").glob("*/frac*/seed*/metrics.json"))
     assert len(runs) >= 12
     assert (tmp_path / "results" / "figures" / "label_efficiency.png").exists()

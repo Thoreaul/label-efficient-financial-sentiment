@@ -95,3 +95,20 @@ def test_label_subsample_is_stratified_and_deterministic():
     assert abs((stance[a] == 0).sum() - round(0.1 * (stance == 0).sum())) <= 1
     full = label_subsample(stance, idx, 1.0, seed=0)
     assert len(full) == (stance != UNLABELED).sum()
+
+
+def test_pseudo_user_split_keeps_each_user_in_one_split():
+    from finsent.data import assign_group_splits, pseudo_user_key
+
+    rng = np.random.default_rng(0)
+    users = rng.integers(0, 3000, size=20000)
+    df = pd.DataFrame({"followers": users * 1.5, "level": users % 3})
+    key = pseudo_user_key(df, ["followers", "level"])
+    split = assign_group_splits(key, 0.1, 0.2)
+    per_user = pd.DataFrame({"u": users, "s": split}).groupby("u")["s"].nunique()
+    assert (per_user == 1).all()
+    np.testing.assert_array_equal(split, assign_group_splits(key, 0.1, 0.2))
+    frac = pd.Series(split).value_counts(normalize=True)
+    assert abs(frac["test"] - 0.2) < 0.05
+    with pytest.raises(KeyError):
+        pseudo_user_key(df, ["nope"])

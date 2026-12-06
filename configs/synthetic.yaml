@@ -32,6 +32,9 @@ plan:
     ablations:
       methods: [weak_multimodal_norecon]
       n_seeds: 1
+    tuning:
+      methods: [sup_text_lora2e4, sup_text_full2e5]
+      n_seeds: 1
 
 eval:
   n_boot: 200
