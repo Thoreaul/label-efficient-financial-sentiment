@@ -14,9 +14,7 @@ def embedding_dim(cardinality: int, max_dim: int = 32) -> int:
     return int(min(max_dim, max(4, round(1.6 * cardinality ** 0.56))))
 
 
-# --------------------------------------------------------------------------- #
 # Metadata autoencoder
-# --------------------------------------------------------------------------- #
 class MetadataEncoder(nn.Module):
     """Standardized dense features + multi-hot flags + one embedding per categorical field -> z.
 
@@ -131,9 +129,7 @@ class MetadataAutoencoder(nn.Module):
         return z, loss, parts
 
 
-# --------------------------------------------------------------------------- #
 # Text encoder
-# --------------------------------------------------------------------------- #
 class LoRATextEncoder(nn.Module):
     """FinBERT with LoRA adapters on the attention projections (only adapters train)."""
 

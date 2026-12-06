@@ -1,4 +1,4 @@
-"""Step 1 (GPU): teacher scores for every post and the label-free ensemble targets.
+""" teacher scores for every post and the label-free ensemble targets.
 
     python scripts/build_targets.py --config configs/local.yaml
 

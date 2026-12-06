@@ -27,9 +27,7 @@ MISSING_SUFFIXES = ("nan", "None", "")     # one-hot columns that encode "value 
 UNLABELED = -1
 
 
-# --------------------------------------------------------------------------- #
 # Text
-# --------------------------------------------------------------------------- #
 def clean_text(texts: pd.Series) -> pd.Series:
     """Vectorized cleaning: HTML entities, a trailing literal ``nan`` left by
     concatenating an empty field, and whitespace. Tickers, mentions and
@@ -41,9 +39,7 @@ def clean_text(texts: pd.Series) -> pd.Series:
     return s
 
 
-# --------------------------------------------------------------------------- #
 # Schema
-# --------------------------------------------------------------------------- #
 @dataclass
 class DataSpec:
     """Which raw columns are text, label and features (from the config)."""
@@ -209,9 +205,7 @@ def prepare_posts(csv_path: str | Path, spec: DataSpec, chunksize: int = 4000,
     return posts, vocab, summary
 
 
-# --------------------------------------------------------------------------- #
 # Splits
-# --------------------------------------------------------------------------- #
 def assign_splits(texts: pd.Series, val_frac: float = 0.1, test_frac: float = 0.2,
                   salt: str = "finsent") -> np.ndarray:
     """Deterministic train/val/test assignment by hashing the normalized text.

@@ -1,5 +1,4 @@
-"""Run the whole experiment plan from the config; finished runs are skipped, so it can be re-launched
-after a Colab disconnect and will continue where it stopped.
+"""Run the whole experiment plan from the config; finished runs are skipped.
 
     python scripts/run_all.py --config configs/local.yaml                 # main + label efficiency + ablations
     python scripts/run_all.py --config configs/local.yaml --stage main    # one stage

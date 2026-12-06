@@ -1,4 +1,4 @@
-"""Step 4: collect all finished runs into results/RESULTS.md, CSV tables and figures.
+"""collect all finished runs into results/RESULTS.md, CSV tables and figures.
 
     python scripts/aggregate.py --config configs/local.yaml
 

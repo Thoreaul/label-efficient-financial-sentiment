@@ -20,9 +20,7 @@ from .utils import get_device, git_commit, load_json, save_json, set_seed
 LOGGER = logging.getLogger(__name__)
 
 
-# --------------------------------------------------------------------------- #
 # Paths and loading
-# --------------------------------------------------------------------------- #
 def paths(cfg: dict) -> dict[str, Path]:
     p = cfg["paths"]
     return {k: Path(v) for k, v in p.items()}
@@ -50,16 +48,14 @@ def method_cfg(cfg: dict, method: str) -> dict:
         raise KeyError(f"Unknown method {method!r}; defined: {sorted(cfg['methods'])}") from e
 
 
-# --------------------------------------------------------------------------- #
 # Shared evaluation
-# --------------------------------------------------------------------------- #
 def evaluate_scores(df: pd.DataFrame, score: np.ndarray, n_boot: int = 2000, seed: int = 0,
                     weak_scale: bool = False) -> tuple[dict, pd.DataFrame]:
     """Evaluate one score per post.
 
-    * threshold for macro-F1 / balanced accuracy chosen on labeled *validation* posts;
-    * AUC (+ bootstrap CI), macro-F1, balanced accuracy on labeled *test* posts;
-    * agreement with the teacher-ensemble target on *all* test posts
+     threshold for macro-F1 / balanced accuracy chosen on labeled validation posts;
+     AUC (+ bootstrap CI), macro-F1, balanced accuracy on labeled test posts;
+     agreement with the teacher-ensemble target on all test posts
       (MSE/R^2 only when the score lives on the target's [-1, 1] scale).
     """
     split, stance = df["split"].to_numpy(), df["stance"].to_numpy()
@@ -88,9 +84,7 @@ def write_run(out: Path, metrics: dict, preds: pd.DataFrame, meta: dict) -> None
     save_json({**meta, "git_commit": git_commit(), **metrics}, out / "metrics.json")
 
 
-# --------------------------------------------------------------------------- #
 # Neural methods
-# --------------------------------------------------------------------------- #
 def tokenize_cached(cfg: dict, texts: pd.Series, post_ids: np.ndarray) -> list[np.ndarray]:
     from transformers import AutoTokenizer
 
@@ -171,7 +165,7 @@ def run_neural(cfg: dict, method: str, seed: int, frac: float = 1.0, device=None
     pretrain_losses = []
     if m.get("metadata", False) and m.get("pretrain_metadata_epochs", 0):
         from .train import pretrain_metadata
-        # self-supervised on the metadata of *training* posts only
+        # self-supervised on the metadata of training*posts only
         pretrain_losses = pretrain_metadata(model, arrays, train_all, m["pretrain_metadata_epochs"], device, seed=seed)
 
     tcfg = TrainConfig(**{**cfg["train"], **(m.get("train") or {})})

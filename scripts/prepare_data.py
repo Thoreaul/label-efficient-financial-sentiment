@@ -1,10 +1,9 @@
-"""Step 0 (CPU, run once): wide CSV -> compact, leakage-safe tables in ``paths.processed_dir``.
+""" wide CSV -> compact, leakage-safe tables in ``paths.processed_dir``.
 
     python scripts/prepare_data.py --config configs/local.yaml
 
 Outputs: posts.parquet (text, stance, features, split), vocab.json,
-feature_info.json, prepare_summary.json. Needs only numpy/pandas/pyarrow, so it
-can run on a laptop next to the raw file; upload the (small) outputs to Colab.
+feature_info.json, prepare_summary.json. Needs only numpy/pandas/pyarrow
 """
 
 from __future__ import annotations

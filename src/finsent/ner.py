@@ -14,9 +14,7 @@ import pandas as pd
 LOGGER = logging.getLogger(__name__)
 
 
-# --------------------------------------------------------------------------- #
 # Transformer NER
-# --------------------------------------------------------------------------- #
 def extract_entities(texts: list[str], model: str = "dslim/bert-base-NER", batch_size: int = 64,
                      device: int | str | None = None, min_score: float = 0.5) -> pd.DataFrame:
     """Batched token-classification NER with sub-word aggregation.
@@ -40,9 +38,7 @@ def extract_entities(texts: list[str], model: str = "dslim/bert-base-NER", batch
     return pd.DataFrame(rows, columns=["post", "type", "text", "score", "start", "end"])
 
 
-# --------------------------------------------------------------------------- #
 # Financial-term lexicon (FIBO ontology + term lists)
-# --------------------------------------------------------------------------- #
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
@@ -89,9 +85,7 @@ def top_terms(matches: list[list[str]], k: int = 30) -> pd.DataFrame:
     return pd.DataFrame(c.most_common(k), columns=["term", "n_posts"])
 
 
-# --------------------------------------------------------------------------- #
 # Fuzzy keyword filter (e.g. all posts about Apple / GoPro)
-# --------------------------------------------------------------------------- #
 def fuzzy_filter(texts: list[str], keywords: list[str], threshold: float = 80.0,
                  workers: int = -1) -> np.ndarray:
     """Boolean mask of posts containing any keyword up to small misspellings.

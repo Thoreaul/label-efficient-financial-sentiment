@@ -20,10 +20,7 @@ from .utils import autocast_dtype
 LOGGER = logging.getLogger(__name__)
 
 
-# --------------------------------------------------------------------------- #
 # Arrays
-# --------------------------------------------------------------------------- #
-@dataclass
 class PostArrays:
     """Column-oriented view of the posts that every batch is gathered from."""
 
@@ -146,9 +143,7 @@ class _IndexDataset(torch.utils.data.Dataset):
         return i
 
 
-# --------------------------------------------------------------------------- #
 # Training
-# --------------------------------------------------------------------------- #
 @dataclass
 class TrainConfig:
     epochs: int = 3
