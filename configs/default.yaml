@@ -174,3 +174,66 @@ report:
   subgroup_methods: [weak_text, weak_multimodal, sup_text, sup_multimodal]
   subgroups: []                       # categorical fields to break results down by
   min_subgroup_n: 100
+
+# --------------------------------------------------------------------------- #
+# Tier-1 protocol (PLAN.md). Column names for the author key go in the private config.
+# --------------------------------------------------------------------------- #
+tier1:
+  split:
+    by: pseudo_user                 # pseudo_user | text (replication)
+    salt: finsent-user-t1           # new partition: its test set was never scored before Tier 1
+    key: []                         # private: profile fields + asset flags + activity counts
+  max_cluster_frac: 0.02            # K_cons clusters above this share of posts are split by K_full
+  budgets: [100, 250, 500, 1000, 2500, 5000, 10000, all]
+  budget_val_frac: 0.2              # validation lives inside the label budget
+  small_budget: 1000                # N <= small_budget: fixed schedule, no early stopping
+  small_schedule: {batch_size: 16, max_steps: 300, max_epochs: 20}
+  large_schedule: {batch_size: 64, epochs: 8, patience: 2}
+  selection_seeds: [0, 1]
+  final_seeds: [10, 11, 12, 13, 14]
+  final_seeds_small: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+  many_seeds_budget: 500            # N <= this: final_seeds_small
+  weak:                             # stage 1 (also the DAPT control): fixed recipe, no labels
+    epochs: 2
+    batch_size: 64
+    lr: {lora: 5.0e-4, full: 5.0e-5}
+  dapt: {mlm_prob: 0.15, mlm_head_from: bert-base-uncased}
+  families: [sup_text, sup_multimodal, sup_multimodal_ss, twostage_text, twostage_multimodal]
+  defaults: {weight_decay: 0.01, dropout: 0.1, recon_alpha: 0.1, mask_prob: 0.15}
+  stage_a: [[lora, 5.0e-4], [lora, 1.0e-3], [full, 5.0e-5], [full, 1.0e-4]]
+  stage_b_text: [[0.0, 0.1], [0.0, 0.3], [0.1, 0.1], [0.1, 0.3]]     # (weight decay, dropout)
+  stage_b_multimodal: [0.03, 0.3, 1.0, 3.0]                        # reconstruction weight alpha
+  ss_unlabeled_batch: 256
+  controls_budget: 1000
+  controls: [mean, single, shuffled, dapt]
+  ablation_budget: 1000
+  ablations:                        # lists (not mappings) so that a derived config replaces them
+    - {name: alpha0, alpha: 0.0}
+    - {name: mask0, mask: 0.0}
+    - {name: mask0.3, mask: 0.3}
+    - {name: pretrain5, pretrain: 5}
+  oracle:                           # sensitivity: selection on the large validation split
+    - {family: sup_text, budgets: [250, 1000, all]}
+    - {family: twostage_text, budgets: [250, 1000, all]}
+    - {family: sup_multimodal, budgets: [250, 1000, all]}
+  self_training: {taus: [0.9, 0.95, 0.99], pool: 20000}
+  delta: 0.01                       # smallest effect of interest (AUC)
+  n_boot: 2000
+  confirmatory:                     # PLAN §9; Holm over all rows
+    - {claim: H1, a: twostage_text, b: sup_text, budgets: [250, 1000, all]}
+    - {claim: H2, a: twostage_text, b: twostage_text@shuffled, budgets: [1000]}
+    - {claim: H2, a: twostage_text, b: twostage_text@dapt, budgets: [1000]}
+    - {claim: H3, a: twostage_text, b: twostage_text@mean, budgets: [1000]}
+    - {claim: H3, a: twostage_text, b: twostage_text@single, budgets: [1000]}
+    - {claim: H4, a: sup_multimodal, b: sup_text, budgets: [250, 1000, all]}
+    - {claim: H5, a: sup_multimodal, b: sup_multimodal@alpha0, budgets: [1000]}
+    - {claim: H5, a: sup_multimodal_ss, b: sup_multimodal, budgets: [250, 1000]}
+    - {claim: H6, a: best_system, b: best_baseline, budgets: [250, 1000, all]}
+  sensitivity:
+    - {a: twostage_text@oracle, b: sup_text@oracle, budgets: [250, 1000, all]}
+    - {a: sup_multimodal@oracle, b: sup_text@oracle, budgets: [250, 1000, all]}
+    - {a: sup_multimodal@mask0, b: sup_multimodal, budgets: [1000]}
+    - {a: sup_multimodal@mask0.3, b: sup_multimodal, budgets: [1000]}
+    - {a: sup_multimodal@pretrain5, b: sup_multimodal, budgets: [1000]}
+    - {a: twostage_multimodal, b: sup_multimodal, budgets: [100, 250, 500, 1000, 2500, 5000, 10000, all]}
+  curve_baselines: [tfidf_lr, tfidf_meta_lr, tfidf_teacher_lr, self_training]

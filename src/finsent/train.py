@@ -160,6 +160,9 @@ class TrainConfig:
     patience: int = 2
     num_workers: int = 2
     log_every: int = 200
+    max_steps: int = 0               # > 0: exactly this many optimizer steps (overrides epochs/min_steps)
+    early_stopping: bool = True      # False: train the full schedule and keep the last checkpoint
+    unlabeled_batch_size: int = 256  # metadata-only batch per step for reconstruction on unlabeled posts
     extra: dict = field(default_factory=dict)
 
 
@@ -223,19 +226,37 @@ def trainable_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     return {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if k in keep}
 
 
+def _metadata_batch(arrays: PostArrays, idx: np.ndarray, device: torch.device) -> tuple[torch.Tensor, ...]:
+    return tuple(torch.from_numpy(a[idx]).to(device, non_blocking=True)
+                 for a in (arrays.dense, arrays.multi, arrays.cat))
+
+
 def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, cfg: TrainConfig,
-        device: torch.device, seed: int, pad_id: int = 0) -> tuple[torch.nn.Module, list[dict]]:
+        device: torch.device, seed: int, pad_id: int = 0,
+        unlabeled_idx: np.ndarray | None = None) -> tuple[torch.nn.Module, list[dict]]:
     """AdamW (separate LRs for adapters vs. new layers), linear warmup/decay, gradient clipping,
     mixed precision, early stopping on the validation criterion; restores the best checkpoint.
 
     Training length is ``max(epochs * len(loader), min_steps)`` optimizer steps with ``epochs``
-    evenly spaced validations, so tiny label fractions still get a comparable number of updates.
+    evenly spaced validations, or exactly ``max_steps`` steps if set. With ``early_stopping=False``
+    the whole schedule is trained, validation is only recorded at the end and the last
+    checkpoint is kept.
+
+    ``unlabeled_idx`` (semi-supervised reconstruction): every step also draws a metadata-only
+    batch of these posts; the reconstruction loss is averaged over labeled and unlabeled posts,
+    while the objective (classification) uses the labeled batch only.
     """
     model.to(device)
     loader = make_loader(arrays, train_idx, cfg.batch_size, True, seed, pad_id, model.use_text, cfg.num_workers)
-    total = max(cfg.epochs * len(loader), cfg.min_steps, 1)
-    n_evals = max(cfg.epochs, 1)
+    if cfg.max_steps > 0:
+        total = int(cfg.max_steps)
+    else:
+        total = max(cfg.epochs * len(loader), cfg.min_steps, 1)
+    n_evals = max(cfg.epochs, 1) if cfg.early_stopping else 1
     eval_at = set(np.linspace(total / n_evals, total, n_evals).round().astype(int).tolist())
+    use_unlabeled = (unlabeled_idx is not None and len(unlabeled_idx) > 0 and model.use_metadata
+                     and cfg.recon_alpha > 0)
+    u_rng = np.random.default_rng(seed + 1_000_003)
     opt = torch.optim.AdamW(_param_groups(model, cfg))
     sched = _linear_warmup(opt, math.ceil(cfg.warmup_ratio * total), total)
     amp = autocast_dtype(device)
@@ -255,6 +276,12 @@ def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, c
         b = _to(batch, device)
         with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
             out, recon = model(b, with_recon=cfg.recon_alpha > 0)
+            if use_unlabeled:
+                u = u_rng.choice(unlabeled_idx, size=min(cfg.unlabeled_batch_size, len(unlabeled_idx)),
+                                 replace=False)
+                _, recon_u, _ = model.metadata(*_metadata_batch(arrays, u, device))
+                n_l = b["idx"].numel()
+                recon = (recon.float() * n_l + recon_u.float() * len(u)) / (n_l + len(u))
         obj = objective_loss(model, out, b)
         loss = obj + cfg.recon_alpha * recon.float()
         opt.zero_grad(set_to_none=True)
@@ -277,11 +304,13 @@ def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, c
                    "train_recon": run_rec / n, "posts_per_sec": n / (time.time() - t0), **val}
             history.append(rec)
             LOGGER.info("eval | %s", {k: round(v, 4) for k, v in rec.items()})
-            if score > best + 1e-6:
+            if not cfg.early_stopping:
+                pass                                   # last checkpoint is kept
+            elif score > best + 1e-6:
                 best, bad, best_state = score, 0, trainable_state(model)
             else:
                 bad += 1
-            if bad >= cfg.patience:
+            if cfg.early_stopping and bad >= cfg.patience:
                 LOGGER.info("Early stopping at step %d", step)
                 break
             t0, n, run_obj, run_rec = time.time(), 0, 0.0, 0.0

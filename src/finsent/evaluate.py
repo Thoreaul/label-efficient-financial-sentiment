@@ -108,3 +108,119 @@ def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, floa
         "spearman": float(np.corrcoef(rankdata(y), rankdata(p))[0, 1]),
         "n": int(len(y)),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Clustered (author-level) bootstrap over posts and seeds
+# --------------------------------------------------------------------------- #
+def weighted_auc_rows(y: np.ndarray, s: np.ndarray, W: np.ndarray) -> np.ndarray:
+    """AUC of one score vector under many weightings of the posts.
+
+    ``y`` [n] in {0, 1}, ``s`` [n], ``W`` [B, n] non-negative weights (e.g. how often each post's
+    cluster was drawn). Ties count one half. Equals the unweighted Mann-Whitney AUC when all
+    weights are 1.
+    """
+    y = np.asarray(y, np.float64)
+    s = np.asarray(s, np.float64)
+    order = np.argsort(s, kind="stable")
+    ss, ys = s[order], y[order]
+    Ws = np.asarray(W, np.float64)[:, order]
+    neg_w = Ws * (1.0 - ys)
+    cum = np.concatenate([np.zeros((Ws.shape[0], 1)), np.cumsum(neg_w, axis=1)], axis=1)
+    left = np.searchsorted(ss, ss, side="left")
+    right = np.searchsorted(ss, ss, side="right")
+    below = cum[:, left]
+    equal = cum[:, right] - cum[:, left]
+    pos_w = Ws * ys
+    num = (pos_w * (below + 0.5 * equal)).sum(axis=1)
+    wp, wn = pos_w.sum(axis=1), neg_w.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where((wp > 0) & (wn > 0), num / (wp * wn), np.nan)
+
+
+def cluster_weights(clusters: np.ndarray, n_boot: int, rng: np.random.Generator) -> np.ndarray:
+    """[n_boot, n] post weights: each cluster's multiplicity in a resample of the clusters."""
+    codes, inv = np.unique(np.asarray(clusters), return_inverse=True)
+    counts = rng.multinomial(len(codes), np.full(len(codes), 1.0 / len(codes)), size=n_boot)
+    return counts[:, inv].astype(np.float64)
+
+
+def _seed_auc_matrix(y, S, W, chunk=250):
+    """[n_boot, n_seeds] AUC of every seed's scores under every resample weighting."""
+    out = np.empty((W.shape[0], S.shape[0]))
+    for k in range(S.shape[0]):
+        for a in range(0, W.shape[0], chunk):
+            out[a:a + chunk, k] = weighted_auc_rows(y, S[k], W[a:a + chunk])
+    return out
+
+
+def clustered_comparison(y: np.ndarray, clusters: np.ndarray, A: dict, B: dict, n_boot: int = 2000,
+                         seed: int = 0) -> dict[str, float]:
+    """Mean-over-seeds AUC of A minus that of B, with a two-level bootstrap.
+
+    ``A`` / ``B`` map seed -> score vector on the same posts. The estimand is the expected AUC of a
+    *single* run (seed-averaged AUC, not the AUC of seed-averaged scores: at a label budget every
+    seed draws different labels, so averaging scores would pool several budgets' worth of labels).
+    Each resample draws authors (clusters) with replacement and, independently, seeds with
+    replacement -- the same seed draws for A and B when both were run on the same seeds (paired
+    label subsets), separate draws otherwise.
+
+    Returns the point estimate, 95 % and 90 % percentile intervals and a two-sided bootstrap p-value.
+    """
+    y = np.asarray(y, np.float64)
+    rng = np.random.default_rng(seed)
+    ka, kb = sorted(A), sorted(B)
+    SA = np.stack([np.asarray(A[k], np.float64) for k in ka])
+    SB = np.stack([np.asarray(B[k], np.float64) for k in kb])
+    W = cluster_weights(clusters, n_boot, rng)
+    MA, MB = _seed_auc_matrix(y, SA, W), _seed_auc_matrix(y, SB, W)
+    paired = ka == kb
+    da = rng.integers(0, len(ka), size=(n_boot, len(ka)))
+    db = da if paired else rng.integers(0, len(kb), size=(n_boot, len(kb)))
+    rows = np.arange(n_boot)[:, None]
+    d = np.nanmean(MA[rows, da], axis=1) - np.nanmean(MB[rows, db], axis=1)
+    d = d[np.isfinite(d)]
+    ones = np.ones((1, len(y)))
+    est = float(np.mean([weighted_auc_rows(y, s, ones)[0] for s in SA])
+                - np.mean([weighted_auc_rows(y, s, ones)[0] for s in SB]))
+    p = 2 * min((d <= 0).mean(), (d >= 0).mean())
+    return {"diff_auc": est, "ci95_low": float(np.percentile(d, 2.5)), "ci95_high": float(np.percentile(d, 97.5)),
+            "ci90_low": float(np.percentile(d, 5)), "ci90_high": float(np.percentile(d, 95)),
+            "p_value": float(min(1.0, p)), "paired_seeds": bool(paired), "n_seeds_a": len(ka),
+            "n_seeds_b": len(kb), "n_clusters": int(len(np.unique(clusters)))}
+
+
+def clustered_auc_ci(y: np.ndarray, clusters: np.ndarray, S: dict, n_boot: int = 2000,
+                     seed: int = 0) -> tuple[float, float, float]:
+    """Mean-over-seeds AUC and its two-level bootstrap 95 % interval."""
+    rng = np.random.default_rng(seed)
+    ks = sorted(S)
+    M = _seed_auc_matrix(np.asarray(y, np.float64), np.stack([np.asarray(S[k], np.float64) for k in ks]),
+                         cluster_weights(clusters, n_boot, rng))
+    draw = rng.integers(0, len(ks), size=(n_boot, len(ks)))
+    v = np.nanmean(M[np.arange(n_boot)[:, None], draw], axis=1)
+    est = float(np.mean([auc_score(y, S[k]) for k in ks]))
+    return est, float(np.nanpercentile(v, 2.5)), float(np.nanpercentile(v, 97.5))
+
+
+def holm(pvalues) -> np.ndarray:
+    """Holm-Bonferroni adjusted p-values (family-wise error control)."""
+    p = np.asarray(pvalues, np.float64)
+    order = np.argsort(p)
+    m = len(p)
+    adj = np.empty(m)
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (m - rank) * p[i]))
+        adj[i] = running
+    return adj
+
+
+def verdict(diff: float, p_holm: float, ci90: tuple[float, float], delta: float, alpha: float = 0.05) -> str:
+    """supported / contradicted (significant, Holm-adjusted) / not supported (equivalence: the 90 %
+    interval lies inside (-delta, +delta), i.e. TOST at 5 %) / inconclusive."""
+    if p_holm < alpha:
+        return "supported" if diff > 0 else "contradicted"
+    if -delta < ci90[0] and ci90[1] < delta:
+        return "not supported (equivalent)"
+    return "inconclusive"
