@@ -46,6 +46,29 @@ def test_budget_is_stratified_nested_and_disjoint():
     assert set(tr2) != set(budget_indices(st, pool, 100, seed=3)[0])  # seeds draw different labels
 
 
+def test_author_grouped_budget_keeps_authors_apart():
+    rng = np.random.default_rng(1)
+    st, pool = _stance(4000)
+    cluster = rng.integers(0, 600, size=len(st))                 # ~6 posts per author
+    lab = pool[st[pool] != UNLABELED]
+    rate = (st[lab] == 1).mean()
+    prev_tr, prev_va = set(), set()
+    for n in (100, 250, 1000, ALL):
+        tr, va = budget_indices(st, pool, n, seed=7, cluster=cluster)
+        assert not set(cluster[tr]) & set(cluster[va])         # no author on both sides
+        assert (st[np.concatenate([tr, va])] != UNLABELED).all()
+        if n != ALL:
+            assert len(tr) + len(va) == n and len(va) == round(0.2 * n)
+            assert abs((st[tr] == 1).mean() - rate) < 0.03     # stratified
+        assert {0, 1} <= set(st[va])
+        assert prev_tr <= set(tr) and prev_va <= set(va)       # nested within a seed
+        prev_tr, prev_va = set(tr), set(va)
+    all_tr, all_va = budget_indices(st, pool, ALL, seed=7, cluster=cluster)
+    assert abs(len(all_va) / (len(all_tr) + len(all_va)) - 0.2) < 0.02
+    other = budget_indices(st, pool, ALL, seed=8, cluster=cluster)[1]
+    assert set(other) != set(all_va)                             # seeds draw different val authors
+
+
 def test_budget_larger_than_pool_fails():
     st, pool = _stance(200)
     with pytest.raises(ValueError):
@@ -160,7 +183,7 @@ def test_tier1_end_to_end(tmp_path, tiny_dirs):
         "dapt": {"mlm_prob": 0.15, "mlm_head_from": None},
         "stage_a": [["lora", 1e-3], ["full", 1e-4]],
         "stage_b_text": [[0.0, 0.1]], "stage_b_multimodal": [0.3],
-        "controls_budget": 80, "ablation_budget": 80,
+        "controls_budget": 80, "extra_control_budgets": [40], "ablation_budget": 80,
         "ablations": [{"name": "alpha0", "alpha": 0.0}, {"name": "pretrain1", "pretrain": 1}],
         "oracle": [{"family": "sup_text", "budgets": [40, "all"]}],
         "self_training": {"taus": [0.9], "pool": 200}, "n_boot": 100,
@@ -171,7 +194,8 @@ def test_tier1_end_to_end(tmp_path, tiny_dirs):
             {"claim": "H5", "a": "sup_multimodal", "b": "sup_multimodal@alpha0", "budgets": [80]},
             {"claim": "H5", "a": "sup_multimodal_ss", "b": "sup_multimodal", "budgets": [40]},
             {"claim": "H6", "a": "best_system", "b": "best_baseline", "budgets": [40, "all"]}],
-        "sensitivity": [{"a": "sup_text@oracle", "b": "sup_text", "budgets": [40]}],
+        "sensitivity": [{"a": "sup_text@oracle", "b": "sup_text", "budgets": [40]},
+                        {"a": "twostage_text", "b": "twostage_text@shuffled", "budgets": [40]}],
     }
     # the earlier user-disjoint check's config: Tier 1 reuses its key fields but makes its own split
     cfg["data"]["split"] = {"by": "pseudo_user", "key": ["cat__level", "cat__style", "flag_one", "num_a"]}
@@ -210,6 +234,10 @@ def test_tier1_end_to_end(tmp_path, tiny_dirs):
     m = json.loads(next((out / "runs").glob("twostage_text__*/n40/seed11/metrics.json")).read_text())
     assert m["stage1"]["weak_seed"] == 10 and m["stage1"]["tensors"] > 0
     assert m["train_config"]["early_stopping"] is False             # small budget: fixed schedule
+    assert m["budget_val_by"] == "author"
+    assert any((out / "runs").glob("twostage_text__*init-shuffled/n40/seed11/metrics.json"))  # exploratory controls
+    sens = pd.read_csv(res / "sensitivity.csv")
+    assert ((sens.b == "twostage_text@shuffled") & (sens.budget.astype(str) == "40")).any()
     big = json.loads(next((out / "runs").glob("sup_text__*/nall/seed10/metrics.json")).read_text())
     assert big["train_config"]["early_stopping"] is True
     ss = json.loads(next((out / "runs").glob("sup_multimodal_ss__*/n40/seed10/metrics.json")).read_text())

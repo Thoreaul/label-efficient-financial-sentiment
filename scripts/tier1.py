@@ -23,7 +23,8 @@ import logging
 import time
 
 from finsent.experiment import paths
-from finsent.tier1 import (ALL, FAMILIES, ablation_specs, budget_name, budget_specs, budgets, control_specs,
+from finsent.tier1 import (ALL, FAMILIES, ablation_specs, budget_name, budget_specs, budgets, control_budgets,
+                           control_specs,
                            final_seeds, load_context, load_selection, oracle_items, run_path, run_supervised,
                            run_weak, save_selection, select, selected, sel_path, stage_a_specs, stage_b_specs,
                            t1cfg, weak_path, weak_seed)
@@ -135,12 +136,14 @@ def main() -> None:
         runs = [(selected(cfg, f, b), b, seed) for f in fams for b in budgets(cfg) for seed in final_seeds(cfg, b)]
         _run_list(ctx, runs, "final")
     elif args.stage == "controls":
-        specs = control_specs(cfg)
-        b = t["controls_budget"]
-        b = ALL if b == ALL else int(b)
-        items = [("text", v, s["mode"], weak_seed(cfg, seed)) for v, s in specs.items() for seed in final_seeds(cfg, b)]
-        _weak_list(ctx, list(dict.fromkeys(items)), "controls stage 1")
-        _run_list(ctx, [(s, b, seed) for s in specs.values() for seed in final_seeds(cfg, b)], "controls stage 2")
+        # confirmatory budget first, then exploratory ones (PLAN.md §11)
+        for b in control_budgets(cfg):
+            specs = control_specs(cfg, b)
+            items = [("text", v, s["mode"], weak_seed(cfg, seed)) for v, s in specs.items()
+                     for seed in final_seeds(cfg, b)]
+            _weak_list(ctx, list(dict.fromkeys(items)), f"controls stage 1 (n={budget_name(b)})")
+            _run_list(ctx, [(s, b, seed) for s in specs.values() for seed in final_seeds(cfg, b)],
+                      f"controls stage 2 (n={budget_name(b)})")
     elif args.stage == "ablations":
         b = t["ablation_budget"]
         b = ALL if b == ALL else int(b)

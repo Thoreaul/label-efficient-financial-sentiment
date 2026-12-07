@@ -15,7 +15,8 @@ import pandas as pd
 from .evaluate import (choose_threshold, classification_metrics, clustered_auc_ci,
                        clustered_comparison, holm, verdict)
 from .experiment import paths
-from .tier1 import (ALL, FAMILIES, Context, ablation_specs, budget_name, budgets, control_specs, final_seeds,
+from .tier1 import (ALL, FAMILIES, Context, ablation_specs, budget_name, budgets, control_budgets, control_specs,
+                    final_seeds,
                     oracle_items, run_path, sel_path, selected, spec_id, t1cfg)
 from .tier1_baselines import baseline_names, baseline_path
 from .utils import load_json, save_json
@@ -41,8 +42,9 @@ def systems(cfg: dict) -> dict[tuple[str, str], tuple[str, object]]:
         for name in baseline_names(cfg):
             out[(name, budget_name(b))] = ("baseline", name)
     if t.get("controls"):
-        for v, spec in control_specs(cfg).items():
-            out[(f"twostage_text@{v}", budget_name(t["controls_budget"]))] = ("neural", spec)
+        for cb in control_budgets(cfg):
+            for v, spec in control_specs(cfg, cb).items():
+                out[(f"twostage_text@{v}", budget_name(cb))] = ("neural", spec)
     if t.get("ablations"):
         for v, spec in ablation_specs(cfg).items():
             out[(f"sup_multimodal@{v}", budget_name(t["ablation_budget"]))] = ("neural", spec)

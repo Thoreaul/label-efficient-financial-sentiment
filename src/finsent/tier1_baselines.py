@@ -16,7 +16,7 @@ import scipy.sparse as sp
 
 from .baselines import metadata_matrix
 from .evaluate import auc_score
-from .tier1 import (Context, budget_indices, budget_name, budgets, final_seeds, root, t1cfg,
+from .tier1 import (Context, budget_name, budget_split, budgets, final_seeds, root, t1cfg,
                     write_predictions)
 from .utils import git_commit, save_json
 
@@ -180,7 +180,7 @@ def run_baseline(ctx: Context, F: Features, name: str, b, seed: int, force: bool
     out = baseline_path(ctx.cfg, name, b, seed)
     if (out / "metrics.json").exists() and not force:
         return out
-    tr, va = budget_indices(ctx.stance, ctx.pool, b, seed, float(t1cfg(ctx.cfg)["budget_val_frac"]))
+    tr, va = budget_split(ctx, b, seed)
     s, chosen = fit_baseline(ctx, F, name, tr, va, seed)
     parts = {"budget_val": (va, s[va]), "val": (ctx.val_lab, s[ctx.val_lab]), "test": (ctx.test_lab, s[ctx.test_lab])}
     write_predictions(ctx, out, parts)
@@ -188,6 +188,7 @@ def run_baseline(ctx: Context, F: Features, name: str, b, seed: int, force: bool
     save_json({"kind": "baseline", "name": name, "budget": budget_name(b), "seed": seed, "n_train": int(len(tr)),
                "n_budget_val": int(len(va)), "val_auc": val_auc,
                "oracle_val_auc": auc_score(ctx.stance[ctx.val_lab], s[ctx.val_lab]), "chosen": chosen,
+               "budget_val_by": t1cfg(ctx.cfg).get("budget_val_by", "author"),
                "git_commit": git_commit()}, out / "metrics.json")
     LOGGER.info("%-17s n=%-5s seed=%d | budget-val AUC %.4f", name, budget_name(b), seed, val_auc)
     return out

@@ -1,8 +1,8 @@
 # Tier-1 evaluation plan
 
-Status: **v3** (2026-12-07), written before any Tier-1 run; δ = 0.01 confirmed. The export has no posting
-time, so no temporal split is possible. Once committed, this file fixes the protocol;
-any later change is recorded with date and reason in the deviations log (§11).
+Status: **v4** (2026-12-07). v3 was fixed before any Tier-1 run and executed as **Tier-1 v1**; after its single
+test scoring a validation flaw was found, and **Tier-1 v2** reruns the protocol with that one correction on a fresh
+partition (§11). δ = 0.01. The export has no posting time, so no temporal split is possible.
 
 ## 0. What has already been seen
 
@@ -10,7 +10,8 @@ Earlier rounds (main comparison, label efficiency, ablations, learning-rate tuni
 main comparison and tuning on a user-disjoint split) were evaluated on their test sets, and the design of
 this plan was influenced by those results. To limit adaptive overfitting, Tier 1 uses a **new user-disjoint
 partition** (new salt) whose test set has never been scored (§2), and results on the earlier splits are
-labelled "previously viewed" wherever they are reported.
+labelled "previously viewed" wherever they are reported. The Tier-1 v1 test split (salt `finsent-user-t1`) was scored
+once on 2026-12-07; v2 uses a new partition (§11).
 
 ## 1. Claims under test
 
@@ -41,7 +42,11 @@ A claim is reported as **supported**, **not supported** (equivalence shown, §8)
 
 - N ∈ {100, 250, 500, 1k, 2.5k, 5k, 10k, all} labeled posts, drawn class-stratified (proportional) from the training split,
   re-drawn for every seed and nested across budgets within a seed (each budget is a prefix of one per-seed permutation).
-- **Validation lives inside the budget:** 80 % of the N labels train, 20 % validate (stratified). The large validation split is used only for the oracle-validation sensitivity analysis (§9).
+- **Validation lives inside the budget and is author-disjoint (v2):** per seed, the training split's authors are
+  shuffled and a prefix holding 20 % of its labeled posts forms the validation-author pool; a budget of N posts
+  takes 0.8 N from the other authors (training) and 0.2 N from that pool (validation, at least one post per class).
+  (v1 split the budget post by post, so authors appeared on both sides — §11.) The large validation split is used
+  only for the oracle-selection sensitivity analysis (§9).
 - Unlabeled pool (weak stage, semi-supervised reconstruction, unsupervised preprocessing): text and metadata of all training-split posts, so that one weak-stage model can be shared across budgets. Labels outside the budget are never read; validation/test posts are never in the pool.
 - Seeds: 10 for N ≤ 500, 5 otherwise. Selection seeds (0–1) and final seeds (10–19) are disjoint. Final seed s uses weak-stage model 10 + (s mod 5).
 
@@ -169,7 +174,11 @@ replication ≈ 1.5 h; baselines run on the CPU in parallel).
 
 | Date | Change | Reason |
 |---|---|---|
-| | | |
+| 2026-12-07 | Tier-1 v1 completed (salt `finsent-user-t1`, in-budget validation split post by post) and its test split scored once. Its results are kept and reported as v1. | — |
+| 2026-12-07 | **Flaw found after v1 scoring:** the in-budget validation posts shared authors with the budget's training posts, while the test split is author-disjoint, so validation rewarded memorizing authors (e.g. metadata-only LightGBM: in-budget validation AUC 0.909 vs test 0.628; it was picked as the H6 "best baseline" at N = all, making v1 comparison 16 invalid). | design error |
+| 2026-12-07 | **v2:** in-budget validation is author-disjoint (`budget_val_by: author`): per seed, a share of the training split's authors holding 20 % of its labeled posts supplies the validation posts; budgets stay stratified and nested. Nothing else changes (grids, seeds, budgets, the 16 confirmatory tests, δ). | fixes the flaw above |
+| 2026-12-07 | v2 uses a new partition (salt `finsent-user-t1v2`) whose test split has never been scored; stage-1 models are retrained on its training split. | the v1 test split has been seen |
+| 2026-12-07 | Exploratory, not in the Holm family: the H2/H3 controls are also run at N = 250 (`extra_control_budgets`), compared in the sensitivity table. | added after seeing v1, where the H1 gain appeared at N = 250 but not at N = 1k |
 
 ## 12. Known limitations
 

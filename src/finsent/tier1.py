@@ -172,12 +172,57 @@ def hybrid_key(df: pd.DataFrame, fields: list[str], dense: list[str],
 # --------------------------------------------------------------------------- #
 # Label budgets
 # --------------------------------------------------------------------------- #
-def budget_indices(stance: np.ndarray, pool: np.ndarray, b, seed: int,
-                   val_frac: float = 0.2) -> tuple[np.ndarray, np.ndarray]:
-    """N labeled posts from the training split, class-stratified; 1/val_frac-th of each class
-    (every 5th at 20 %) is the in-budget validation set. Budgets are nested for a given seed:
-    the N-post set is a prefix of one fixed per-seed permutation of each class."""
+def _stratified_prefix(idx: np.ndarray, stance: np.ndarray, k: int, rng: np.random.Generator,
+                       min_each: int = 0) -> np.ndarray:
+    """First k posts of one fixed per-seed permutation of each class, class-proportional
+    (prefixes are nested across k); at least ``min_each`` per class when k allows."""
+    pos = rng.permutation(idx[stance[idx] == 1])
+    neg = rng.permutation(idx[stance[idx] == 0])
+    if k >= len(idx):
+        return np.concatenate([pos, neg])
+    kp = int(round(k * len(pos) / len(idx)))
+    if k >= 2 * min_each:
+        kp = min(max(kp, min_each), k - min_each)
+    kp, kn = min(kp, len(pos)), min(k - kp, len(neg))
+    return np.concatenate([pos[:kp], neg[:kn]])
+
+
+def budget_indices(stance: np.ndarray, pool: np.ndarray, b, seed: int, val_frac: float = 0.2,
+                   cluster: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """N labeled posts from the training split, class-stratified, with a validation share of
+    ``val_frac`` inside the budget. Re-drawn per seed and nested across budgets for a seed.
+
+    ``cluster`` given (author codes; Tier-1 v2): validation authors are disjoint from training
+    authors, as in the author-disjoint test split. Per seed, the training split's authors are
+    shuffled and a prefix holding ``val_frac`` of the labeled posts becomes the validation-author
+    pool; the budget then takes (1 - val_frac) N posts from the other authors and val_frac N from
+    those, each a stratified prefix of a per-seed permutation.
+
+    ``cluster`` None (Tier-1 v1): post-level split -- every 1/val_frac-th post of each class.
+    Authors then appear on both sides, which rewards memorizing authors (see PLAN.md §11).
+    """
     lab = pool[stance[pool] != UNLABELED]
+    if b != ALL and int(b) > len(lab):
+        raise ValueError(f"budget {int(b)} exceeds the {len(lab)} labeled training posts")
+    if cluster is not None:
+        arng = np.random.default_rng([int(seed), 5521])
+        authors, counts = np.unique(cluster[lab], return_counts=True)
+        order = arng.permutation(len(authors))
+        cum = np.cumsum(counts[order])
+        n_val_auth = int(np.searchsorted(cum, val_frac * len(lab)) + 1)
+        val_auth = authors[order[:n_val_auth]]
+        in_val = np.isin(cluster[lab], val_auth)
+        vpool, tpool = lab[in_val], lab[~in_val]
+        rng = np.random.default_rng([int(seed), 9173])
+        if b == ALL:
+            tr, va = tpool, vpool
+        else:
+            n = int(b)
+            n_val = max(2, int(round(val_frac * n)))
+            tr = _stratified_prefix(tpool, stance, n - n_val, rng)
+            va = _stratified_prefix(vpool, stance, n_val, rng, min_each=1)
+        return np.sort(tr), np.sort(va)
+
     pos, neg = lab[stance[lab] == 1], lab[stance[lab] == 0]
     rng = np.random.default_rng([int(seed), 9173])
     pos, neg = rng.permutation(pos), rng.permutation(neg)
@@ -185,8 +230,6 @@ def budget_indices(stance: np.ndarray, pool: np.ndarray, b, seed: int,
         kp, kn = len(pos), len(neg)
     else:
         n = int(b)
-        if n > len(lab):
-            raise ValueError(f"budget {n} exceeds the {len(lab)} labeled training posts")
         kp = int(round(n * len(pos) / len(lab)))
         kn = n - kp
     step = int(round(1 / val_frac))
@@ -197,6 +240,16 @@ def budget_indices(stance: np.ndarray, pool: np.ndarray, b, seed: int,
         tr.append(take[~is_val])
         va.append(take[is_val])
     return np.sort(np.concatenate(tr)), np.sort(np.concatenate(va))
+
+
+def budget_split(ctx: "Context", b, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """The budget's training and validation posts under the configured grouping."""
+    t = t1cfg(ctx.cfg)
+    by = t.get("budget_val_by", "author")
+    if by not in ("author", "post"):
+        raise ValueError(f"budget_val_by must be 'author' or 'post', not {by!r}")
+    return budget_indices(ctx.stance, ctx.pool, b, seed, float(t["budget_val_frac"]),
+                          cluster=ctx.cluster if by == "author" else None)
 
 
 # --------------------------------------------------------------------------- #
@@ -507,7 +560,7 @@ def run_supervised(ctx: Context, spec: dict, b, seed: int, force: bool = False) 
     if (out / "metrics.json").exists() and not force:
         return out
     set_seed(seed)
-    tr, bv = budget_indices(ctx.stance, ctx.pool, b, seed, float(t1cfg(ctx.cfg)["budget_val_frac"]))
+    tr, bv = budget_split(ctx, b, seed)
     model = build_model(ctx, spec, "supervised")
     init = None
     if spec["twostage"]:
@@ -537,7 +590,8 @@ def run_supervised(ctx: Context, spec: dict, b, seed: int, force: bool = False) 
     save_json({"kind": "neural", "spec": spec, "spec_id": spec_id(spec), "budget": budget_name(b), "seed": seed,
                "n_train": int(len(tr)), "n_budget_val": int(len(bv)), "val_auc": val_auc, "oracle_val_auc": oracle,
                "train_seconds": secs, "steps": history[-1]["step"] if history else 0, "history": history,
-               "stage1": init, "metadata_pretrain_losses": pre_losses, "train_config": dataclasses.asdict(tcfg),
+               "stage1": init, "metadata_pretrain_losses": pre_losses,
+               "budget_val_by": t1cfg(ctx.cfg).get("budget_val_by", "author"), "train_config": dataclasses.asdict(tcfg),
                "git_commit": git_commit()}, out / "metrics.json")
     LOGGER.info("%s n=%s seed=%d | budget-val AUC %.4f (%.1fs)", spec_id(spec), budget_name(b), seed, val_auc, secs)
     return out
@@ -611,7 +665,15 @@ def oracle_items(cfg: dict) -> list[tuple[str, object]]:
     return [(o["family"], ALL if b == ALL else int(b)) for o in (t1cfg(cfg).get("oracle") or []) for b in o["budgets"]]
 
 
-def control_specs(cfg: dict) -> dict[str, dict]:
+def control_budgets(cfg: dict) -> list:
+    """The confirmatory controls budget, then any exploratory ones (not in the Holm family)."""
     t = t1cfg(cfg)
-    base = selected(cfg, "twostage_text", t["controls_budget"])
+    out = [t["controls_budget"]] + list(t.get("extra_control_budgets") or [])
+    return list(dict.fromkeys(ALL if b == ALL else int(b) for b in out))
+
+
+def control_specs(cfg: dict, b=None) -> dict[str, dict]:
+    """Stage-1 variants plugged into the ``twostage_text`` configuration selected at budget b."""
+    t = t1cfg(cfg)
+    base = selected(cfg, "twostage_text", t["controls_budget"] if b is None else b)
     return {v: {**base, "init": v} for v in t["controls"]}
