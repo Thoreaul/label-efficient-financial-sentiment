@@ -1,11 +1,12 @@
+"""Teacher scoring and the PCA-weighted weak target."""
+
 import numpy as np
 import pytest
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-from finsent.labeling import fit_pca_weights, polarity_vector, score_with_classifier, score_with_vader
-
 from conftest import WORDS
+from finsent.teachers import fit_pca_weights, polarity_vector, score_with_classifier, score_with_vader
 
 
 def test_polarity_vector_reads_label_order_from_config():

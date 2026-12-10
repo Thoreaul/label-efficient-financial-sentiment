@@ -1,4 +1,10 @@
-"""Sentiment models: LoRA-tuned FinBERT text encoder + metadata autoencoder."""
+"""Sentiment model: FinBERT text encoder (LoRA or full fine-tuning) + metadata denoising autoencoder.
+
+``SentimentModel`` concatenates the [CLS] embedding of the post with the latent code of its
+metadata and maps the result to one score through a small MLP head. The same architecture is
+trained with a weak objective (regress the teacher-ensemble score) or a supervised one (BCE on
+self-reported stance), so stage-1 weights load directly into a stage-2 model.
+"""
 
 from __future__ import annotations
 
@@ -6,12 +12,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .data import FeatureInfo
+from .data.schema import FeatureInfo
 
 
 def embedding_dim(cardinality: int, max_dim: int = 32) -> int:
     """Rule-of-thumb embedding size ~ 1.6 * K^0.56, clipped to [4, max_dim]."""
-    return int(min(max_dim, max(4, round(1.6 * cardinality ** 0.56))))
+    return int(min(max_dim, max(4, round(1.6 * cardinality**0.56))))
 
 
 # Metadata autoencoder
@@ -22,15 +28,22 @@ class MetadataEncoder(nn.Module):
     by a weight matrix, without materializing thousands of zero columns.
     """
 
-    def __init__(self, info: FeatureInfo, latent_dim: int = 128, hidden_dim: int = 512,
-                 dropout: float = 0.1, max_emb_dim: int = 32):
+    def __init__(
+        self,
+        info: FeatureInfo,
+        latent_dim: int = 128,
+        hidden_dim: int = 512,
+        dropout: float = 0.1,
+        max_emb_dim: int = 32,
+    ):
         super().__init__()
         self.register_buffer("mean", torch.tensor(info.dense_mean or [], dtype=torch.float32), persistent=True)
         self.register_buffer("std", torch.tensor(info.dense_std or [], dtype=torch.float32), persistent=True)
         self.embeddings = nn.ModuleList(nn.Embedding(k, embedding_dim(k, max_emb_dim)) for k in info.cardinalities)
         in_dim = len(info.dense) + len(info.multi_hot) + sum(e.embedding_dim for e in self.embeddings)
-        self.mlp = nn.Sequential(nn.Linear(in_dim, hidden_dim), nn.GELU(), nn.Dropout(dropout),
-                                 nn.Linear(hidden_dim, latent_dim))
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(hidden_dim, latent_dim)
+        )
 
     def standardize(self, dense: torch.Tensor) -> torch.Tensor:
         return (dense - self.mean) / self.std if dense.shape[1] else dense
@@ -43,6 +56,8 @@ class MetadataEncoder(nn.Module):
 
 
 class MetadataDecoder(nn.Module):
+    """Latent code -> reconstructions of the dense, multi-hot and categorical features."""
+
     def __init__(self, info: FeatureInfo, latent_dim: int = 128, hidden_dim: int = 512):
         super().__init__()
         self.trunk = nn.Sequential(nn.Linear(latent_dim, hidden_dim), nn.GELU())
@@ -59,8 +74,13 @@ class MetadataDecoder(nn.Module):
         }
 
 
-def reconstruction_loss(out: dict, dense_std: torch.Tensor, multi: torch.Tensor, cat: torch.Tensor,
-                        weights: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> tuple[torch.Tensor, dict]:
+def reconstruction_loss(
+    out: dict,
+    dense_std: torch.Tensor,
+    multi: torch.Tensor,
+    cat: torch.Tensor,
+    weights: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> tuple[torch.Tensor, dict]:
     """Masked reconstruction loss matched to each feature type.
 
     * dense (standardized): MSE;
@@ -77,8 +97,9 @@ def reconstruction_loss(out: dict, dense_std: torch.Tensor, multi: torch.Tensor,
     if out["multi"] is not None:
         bce = F.binary_cross_entropy_with_logits(out["multi"].float(), multi, reduction="none")
         pos, neg = multi, 1.0 - multi
-        parts["multi_hot"] = 0.5 * ((bce * pos).sum() / pos.sum().clamp_min(1.0)
-                                    + (bce * neg).sum() / neg.sum().clamp_min(1.0))
+        parts["multi_hot"] = 0.5 * (
+            (bce * pos).sum() / pos.sum().clamp_min(1.0) + (bce * neg).sum() / neg.sum().clamp_min(1.0)
+        )
     if out["cat"]:
         num, den = zero, zero
         for j, logits in enumerate(out["cat"]):
@@ -101,8 +122,15 @@ class MetadataAutoencoder(nn.Module):
     capture how fields co-vary rather than copy its input.
     """
 
-    def __init__(self, info: FeatureInfo, latent_dim: int = 128, hidden_dim: int = 512, dropout: float = 0.1,
-                 mask_prob: float = 0.15, recon_weights: tuple[float, float, float] = (1.0, 1.0, 1.0)):
+    def __init__(
+        self,
+        info: FeatureInfo,
+        latent_dim: int = 128,
+        hidden_dim: int = 512,
+        dropout: float = 0.1,
+        mask_prob: float = 0.15,
+        recon_weights: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    ):
         super().__init__()
         self.encoder = MetadataEncoder(info, latent_dim, hidden_dim, dropout)
         self.decoder = MetadataDecoder(info, latent_dim, hidden_dim)
@@ -133,9 +161,17 @@ class MetadataAutoencoder(nn.Module):
 class LoRATextEncoder(nn.Module):
     """FinBERT with LoRA adapters on the attention projections (only adapters train)."""
 
-    def __init__(self, model_name_or_path: str = "ProsusAI/finbert", r: int = 16, alpha: int = 32,
-                 dropout: float = 0.05, target_modules=("query", "key", "value"), pooling: str = "cls",
-                 gradient_checkpointing: bool = False, full_finetune: bool = False):
+    def __init__(
+        self,
+        model_name_or_path: str = "ProsusAI/finbert",
+        r: int = 16,
+        alpha: int = 32,
+        dropout: float = 0.05,
+        target_modules=("query", "key", "value"),
+        pooling: str = "cls",
+        gradient_checkpointing: bool = False,
+        full_finetune: bool = False,
+    ):
         super().__init__()
         from transformers import AutoModel
 
@@ -147,8 +183,14 @@ class LoRATextEncoder(nn.Module):
         else:
             from peft import LoraConfig, TaskType, get_peft_model
 
-            cfg = LoraConfig(r=r, lora_alpha=alpha, lora_dropout=dropout, bias="none",
-                             target_modules=list(target_modules), task_type=TaskType.FEATURE_EXTRACTION)
+            cfg = LoraConfig(
+                r=r,
+                lora_alpha=alpha,
+                lora_dropout=dropout,
+                bias="none",
+                target_modules=list(target_modules),
+                task_type=TaskType.FEATURE_EXTRACTION,
+            )
             self.backbone = get_peft_model(base, cfg)
         self.hidden_size = base.config.hidden_size
         if pooling not in {"cls", "mean"}:
@@ -175,10 +217,21 @@ class SentimentModel(nn.Module):
     fine-tuned as a supervised one (two-stage training) without new layers.
     """
 
-    def __init__(self, info: FeatureInfo | None, text_model: str = "ProsusAI/finbert", use_text: bool = True,
-                 use_metadata: bool = True, objective: str = "weak", latent_dim: int = 128,
-                 ae_hidden_dim: int = 512, head_hidden_dim: int = 128, dropout: float = 0.1,
-                 mask_prob: float = 0.15, recon_weights=(1.0, 1.0, 1.0), lora: dict | None = None):
+    def __init__(
+        self,
+        info: FeatureInfo | None,
+        text_model: str = "ProsusAI/finbert",
+        use_text: bool = True,
+        use_metadata: bool = True,
+        objective: str = "weak",
+        latent_dim: int = 128,
+        ae_hidden_dim: int = 512,
+        head_hidden_dim: int = 128,
+        dropout: float = 0.1,
+        mask_prob: float = 0.15,
+        recon_weights=(1.0, 1.0, 1.0),
+        lora: dict | None = None,
+    ):
         super().__init__()
         if not (use_text or use_metadata):
             raise ValueError("At least one modality must be enabled.")
@@ -192,8 +245,13 @@ class SentimentModel(nn.Module):
         if use_text:
             self.text = LoRATextEncoder(text_model, **(lora or {}))
             fused += self.text.hidden_size
-        self.head = nn.Sequential(nn.LayerNorm(fused), nn.Linear(fused, head_hidden_dim), nn.GELU(),
-                                  nn.Dropout(dropout), nn.Linear(head_hidden_dim, 1))
+        self.head = nn.Sequential(
+            nn.LayerNorm(fused),
+            nn.Linear(fused, head_hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(head_hidden_dim, 1),
+        )
 
     def forward(self, batch: dict, with_recon: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
         feats, recon = [], None

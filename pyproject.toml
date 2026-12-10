@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "finsent"
-version = "0.2.0"
-description = "Multimodal sentiment modeling of financial social media (StockTwits)"
+version = "1.0.0"
+description = "Label-efficient sentiment measurement on financial social media: weak supervision, metadata, and a pre-registered evaluation protocol"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Haoran Teng" }]
@@ -27,19 +27,32 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-analysis = [
-    "gensim>=4.3",
-    "bertopic>=0.16",
-    "sentence-transformers>=2.6",
-    "umap-learn>=0.5",
-    "rapidfuzz>=3.0",
-    "flashtext>=2.7",
-]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "ruff>=0.6"]
+
+[project.scripts]
+finsent = "finsent.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: end-to-end runs on synthetic data"]
+markers = ["slow: end-to-end runs on synthetic data (tiny offline models, CPU)"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "E203",   # aligned dict literals
+    "E221",   # aligned assignments
+    "E241",   # aligned columns in tables
+    "E731",   # small lambdas in the baseline grids
+    "B023",   # loop-bound lambdas are consumed inside the loop
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["finsent"]

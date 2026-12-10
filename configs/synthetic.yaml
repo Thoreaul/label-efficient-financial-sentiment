@@ -1,4 +1,6 @@
-# Smoke test on synthetic data (scripts/make_synthetic_data.py); same layout as the real export.
+# Smoke run of the whole protocol on synthetic data (``finsent synthetic``), with real teacher and
+# FinBERT checkpoints but a much smaller design: two budgets, one selection seed, small grids.
+# Numbers from this config mean nothing; it checks that every stage runs end to end.
 extends: default.yaml
 
 paths:
@@ -15,30 +17,44 @@ data:
     multi_hot: [flag_one, flag_two, flag_three]
     categorical: [ticker, level, style]
   splits: {val: 0.15, test: 0.25}
+  split:
+    key: [cat__level, cat__style, flag_one, num_a]     # stands in for the private author-key fields
+
+model:
+  max_length: 64
 
 train:
-  epochs: 1
+  num_workers: 0
+  log_every: 0
 
-plan:
-  seeds: [0]
-  label_fracs: [0.25, 1.0]
-  stages:
-    main:
-      methods: [weak_text, weak_multimodal, sup_text, sup_multimodal, twostage_text]
-    label_efficiency:
-      methods: [sup_text, twostage_text]
-      label_fracs: [0.25]
-      n_seeds: 1
-    ablations:
-      methods: [weak_multimodal_norecon]
-      n_seeds: 1
-    tuning:
-      methods: [sup_text_lora2e4, sup_text_full2e5]
-      n_seeds: 1
-
-eval:
+tier1:
+  split: {by: pseudo_user, salt: synthetic}
+  budgets: [100, all]
+  small_budget: 100
+  many_seeds_budget: 100
+  small_schedule: {batch_size: 16, max_steps: 40, max_epochs: 5}
+  large_schedule: {batch_size: 32, epochs: 2, patience: 1}
+  selection_seeds: [0]
+  final_seeds: [10]
+  final_seeds_small: [10, 11]
+  weak: {epochs: 1, batch_size: 32, lr: {lora: 5.0e-4, full: 5.0e-5}}
+  stage_a: [[lora, 5.0e-4], [full, 5.0e-5]]
+  stage_b_text: [[0.0, 0.1]]
+  stage_b_multimodal: [0.3]
+  controls_budget: 100
+  extra_control_budgets: []
+  ablation_budget: 100
+  ablations:
+    - {name: alpha0, alpha: 0.0}
+  oracle:
+    - {family: sup_text, budgets: [100]}
+    - {family: twostage_text, budgets: [100]}
+  self_training: {taus: [0.9], pool: 500}
   n_boot: 200
-
-report:
-  subgroups: [level]
-  min_subgroup_n: 20
+  confirmatory:
+    - {claim: H1, a: twostage_text, b: sup_text, budgets: [100, all]}
+    - {claim: H2, a: twostage_text, b: twostage_text@shuffled, budgets: [100]}
+    - {claim: H4, a: sup_multimodal, b: sup_text, budgets: [100, all]}
+    - {claim: H6, a: best_system, b: best_baseline, budgets: [100, all]}
+  sensitivity:
+    - {a: twostage_text@oracle, b: sup_text@oracle, budgets: [100]}

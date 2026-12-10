@@ -2,7 +2,8 @@
 
 Status: **v4** (2026-12-07). v3 was fixed before any Tier-1 run and executed as **Tier-1 v1**; after its single
 test scoring a validation flaw was found, and **Tier-1 v2** reruns the protocol with that one correction on a fresh
-partition (§11). δ = 0.01. The export has no posting time, so no temporal split is possible.
+partition (§11). Tier-1 v2 finished on 2026-12-08 and its test split was scored once on 2026-12-10. δ = 0.01. The export
+has no posting time, so no temporal split is possible.
 
 ## 0. What has already been seen
 
@@ -164,8 +165,9 @@ H1, H4 and H6 on the text-hash split (D2).
 5. Final runs with seeds 10–19, ablations.
 6. One final aggregation that reads the test split; then the text-hash replication.
 
-Commands: `scripts/tier1.py diagnose | baselines | weak | tune_a | tune_b | tune_budgets | final | controls | ablations |
-oracle | report` (notebook section 8). Only `report` reads test predictions; before it, runs print validation AUC only.
+Commands: `finsent protocol --config CFG diagnose | baselines | weak | tune_a | tune_b | tune_budgets | final | controls |
+ablations | oracle | report` (equivalently `scripts/tier1.py`; see `notebooks/colab.ipynb`). Only `report` reads test
+predictions; before it, runs print validation AUC only.
 
 Estimated A100 time ≈ 11 h (stage-1 models ≈ 2.5 h, tuning ≈ 4 h, final runs, controls and ablations ≈ 3 h,
 replication ≈ 1.5 h; baselines run on the CPU in parallel).
@@ -179,6 +181,9 @@ replication ≈ 1.5 h; baselines run on the CPU in parallel).
 | 2026-12-07 | **v2:** in-budget validation is author-disjoint (`budget_val_by: author`): per seed, a share of the training split's authors holding 20 % of its labeled posts supplies the validation posts; budgets stay stratified and nested. Nothing else changes (grids, seeds, budgets, the 16 confirmatory tests, δ). | fixes the flaw above |
 | 2026-12-07 | v2 uses a new partition (salt `finsent-user-t1v2`) whose test split has never been scored; stage-1 models are retrained on its training split. | the v1 test split has been seen |
 | 2026-12-07 | Exploratory, not in the Holm family: the H2/H3 controls are also run at N = 250 (`extra_control_budgets`), compared in the sensitivity table. | added after seeing v1, where the H1 gain appeared at N = 250 but not at N = 1k |
+| 2026-12-07 | Hardware change mid-run: v2 started on an A100; the A100 runtime was reclaimed after 15 of 28 stage-1 (weak) models, and A100, G4 and H100 were then unavailable, so v2 continues on an NVIDIA L4 (same code, f367486). Finished models are not retrained. GPU type can change floating-point results slightly; it does not change the protocol. | availability |
+| 2026-12-10 | Tier-1 v2 completed (every planned run present) and its test split scored once; results in `results/tier1_v2/`. The text-hash replication (D2, step 6 of §10) has not been run. | — |
+| 2026-12-10 | Code reorganized for release: the exploratory pipeline of the earlier rounds was removed (it remains at the git tag `exploratory-final`), modules were renamed and documented, and a single CLI replaced the scripts. No algorithm, setting, seed or on-disk format changed: on synthetic data, every protocol output (metrics, predictions, stage-1 weights, selections, report tables and figure) is identical before and after, apart from timing fields and the recorded commit hash. | release |
 
 ## 12. Known limitations
 

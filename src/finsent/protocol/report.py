@@ -1,7 +1,9 @@
-"""Final Tier-1 aggregation: the only place where test predictions are scored (PLAN §10).
+"""The final report: the only code that scores the test split (PLAN §10).
 
 It refuses to run until every planned run exists (``allow_incomplete`` is for smoke tests and
-stamps the report as incomplete). Only aggregates are written to the results directory.
+stamps the report as incomplete). Only aggregates are written to ``<paths.results_dir>/tier1``:
+``RESULTS_T1.md``, ``runs.csv`` (per run), ``summary.csv`` (per system and budget),
+``confirmatory.csv``, ``sensitivity.csv``, ``figures/budget_curves.png`` and ``manifest.json``.
 """
 
 from __future__ import annotations
@@ -12,14 +14,28 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .evaluate import (choose_threshold, classification_metrics, clustered_auc_ci,
-                       clustered_comparison, holm, verdict)
-from .experiment import paths
-from .tier1 import (ALL, FAMILIES, Context, ablation_specs, budget_name, budgets, control_budgets, control_specs,
-                    final_seeds,
-                    oracle_items, run_path, sel_path, selected, spec_id, t1cfg)
-from .tier1_baselines import baseline_names, baseline_path
-from .utils import load_json, save_json
+from ..config import paths
+from ..data.splits import ALL
+from ..stats import choose_threshold, classification_metrics, clustered_auc_ci, clustered_comparison, holm, verdict
+from ..utils import load_json, save_json
+from .context import Context
+from .design import (
+    FAMILIES,
+    ablation_specs,
+    baseline_names,
+    baseline_path,
+    budget_name,
+    budgets,
+    control_budgets,
+    control_specs,
+    final_seeds,
+    oracle_items,
+    run_path,
+    sel_path,
+    selected,
+    spec_id,
+    t1cfg,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -28,6 +44,7 @@ LOGGER = logging.getLogger(__name__)
 # What should exist
 # --------------------------------------------------------------------------- #
 def oracle_spec(cfg: dict, family: str, b) -> dict | None:
+    """Spec re-selected on the large validation split, if the oracle stage chose one."""
     p = sel_path(cfg, f"oracle_n{budget_name(b)}_{family}")
     return load_json(p)["chosen"] if p.exists() else None
 
@@ -60,6 +77,7 @@ def _b(bn: str):
 
 
 def run_dirs(cfg: dict, kind: str, what, bn: str) -> dict[int, Path]:
+    """Run directory of every final seed of a system at a budget."""
     b = _b(bn)
     if kind == "neural":
         return {s: run_path(cfg, what, b, s) for s in final_seeds(cfg, b)}
@@ -67,6 +85,7 @@ def run_dirs(cfg: dict, kind: str, what, bn: str) -> dict[int, Path]:
 
 
 def missing_runs(cfg: dict) -> list[str]:
+    """Planned report runs without ``metrics.json`` (the report refuses to run while any is missing)."""
     miss = []
     for (name, bn), (kind, what) in systems(cfg).items():
         for s, d in run_dirs(cfg, kind, what, bn).items():
@@ -79,6 +98,8 @@ def missing_runs(cfg: dict) -> list[str]:
 # Scores
 # --------------------------------------------------------------------------- #
 class Scores:
+    """Loads and caches the stored predictions of runs, aligned to the labeled test posts."""
+
     def __init__(self, ctx: Context):
         self.ctx = ctx
         self.pos = pd.Series(np.arange(len(ctx.df)), index=ctx.df["post_id"].to_numpy())
@@ -98,8 +119,12 @@ class Scores:
             order = pd.Series(ts, index=ti).reindex(self.ctx.test_lab).to_numpy()
             if np.isnan(order).any():
                 raise RuntimeError(f"{d} lacks test predictions for some posts")
-            self.cache[d] = {"test": order, "budget_val": out["budget_val"], "val_auc": m["val_auc"],
-                             "oracle_val_auc": m.get("oracle_val_auc")}
+            self.cache[d] = {
+                "test": order,
+                "budget_val": out["budget_val"],
+                "val_auc": m["val_auc"],
+                "oracle_val_auc": m.get("oracle_val_auc"),
+            }
         return self.cache[d]
 
     def per_seed(self, dirs: dict[int, Path]) -> dict[int, np.ndarray]:
@@ -114,22 +139,34 @@ class Scores:
             vi, vs = r["budget_val"]
             thr = choose_threshold(self.ctx.stance[vi].astype(np.float64), vs)
             m = classification_metrics(self.y_test, r["test"], thr)
-            rows.append({"system": name, "budget": bn, "seed": s, "val_auc": r["val_auc"],
-                         "oracle_val_auc": r["oracle_val_auc"], "test_auc": m["auc"], "test_macro_f1": m["macro_f1"],
-                         "test_balanced_acc": m["balanced_accuracy"]})
+            rows.append(
+                {
+                    "system": name,
+                    "budget": bn,
+                    "seed": s,
+                    "val_auc": r["val_auc"],
+                    "oracle_val_auc": r["oracle_val_auc"],
+                    "test_auc": m["auc"],
+                    "test_macro_f1": m["macro_f1"],
+                    "test_balanced_acc": m["balanced_accuracy"],
+                }
+            )
         return rows
 
 
 # --------------------------------------------------------------------------- #
 # Report
 # --------------------------------------------------------------------------- #
-def build_tier1_report(ctx: Context, allow_incomplete: bool = False) -> Path:
+def build_report(ctx: Context, allow_incomplete: bool = False) -> Path:
+    """Score the test split and write every aggregate to ``<paths.results_dir>/tier1``."""
     cfg = ctx.cfg
     t = t1cfg(cfg)
     miss = missing_runs(cfg)
     if miss and not allow_incomplete:
-        raise RuntimeError(f"{len(miss)} planned runs are missing (first: {miss[:5]}); the test split is only "
-                           "scored once everything has finished")
+        raise RuntimeError(
+            f"{len(miss)} planned runs are missing (first: {miss[:5]}); the test split is only "
+            "scored once everything has finished"
+        )
     res = paths(cfg)["results_dir"] / "tier1"
     (res / "figures").mkdir(parents=True, exist_ok=True)
     sc = Scores(ctx)
@@ -146,10 +183,21 @@ def build_tier1_report(ctx: Context, allow_incomplete: bool = False) -> Path:
         kind, what = sysmap[(name, bn)]
         S = sc.per_seed(run_dirs(cfg, kind, what, bn))
         est, lo, hi = clustered_auc_ci(sc.y_test, sc.cl_test, S, n_boot=min(n_boot, 1000))
-        summ.append({"system": name, "budget": bn, "n_seeds": len(g), "val_auc_mean": g.val_auc.mean(),
-                     "test_auc_mean": est, "test_auc_sd": g.test_auc.std(), "ci95_low": lo, "ci95_high": hi,
-                     "macro_f1_mean": g.test_macro_f1.mean(), "balanced_acc_mean": g.test_balanced_acc.mean(),
-                     "config": spec_id(what) if kind == "neural" else what})
+        summ.append(
+            {
+                "system": name,
+                "budget": bn,
+                "n_seeds": len(g),
+                "val_auc_mean": g.val_auc.mean(),
+                "test_auc_mean": est,
+                "test_auc_sd": g.test_auc.std(),
+                "ci95_low": lo,
+                "ci95_high": hi,
+                "macro_f1_mean": g.test_macro_f1.mean(),
+                "balanced_acc_mean": g.test_balanced_acc.mean(),
+                "config": spec_id(what) if kind == "neural" else what,
+            }
+        )
     summary = pd.DataFrame(summ)
 
     # best system / best baseline per budget, chosen on in-budget validation AUC
@@ -183,8 +231,9 @@ def build_tier1_report(ctx: Context, allow_incomplete: bool = False) -> Path:
             if not A or not B:
                 continue
             r = clustered_comparison(sc.y_test, sc.cl_test, A, B, n_boot=n_boot, seed=1000 + i)
-            comps.append({"claim": c["claim"], "a": c["a"], "b": c["b"], "a_resolved": an, "b_resolved": bnm,
-                          "budget": bn, **r})
+            comps.append(
+                {"claim": c["claim"], "a": c["a"], "b": c["b"], "a_resolved": an, "b_resolved": bnm, "budget": bn, **r}
+            )
     cdf = pd.DataFrame(comps)
     delta = float(t["delta"])
     if len(cdf):
@@ -203,16 +252,30 @@ def build_tier1_report(ctx: Context, allow_incomplete: bool = False) -> Path:
             except KeyError:
                 continue
             if A and B:
-                sens.append({"a": c["a"], "b": c["b"], "budget": bn,
-                             **clustered_comparison(sc.y_test, sc.cl_test, A, B, n_boot=n_boot, seed=7)})
+                sens.append(
+                    {
+                        "a": c["a"],
+                        "b": c["b"],
+                        "budget": bn,
+                        **clustered_comparison(sc.y_test, sc.cl_test, A, B, n_boot=n_boot, seed=7),
+                    }
+                )
     sdf = pd.DataFrame(sens)
     sdf.to_csv(res / "sensitivity.csv", index=False)
 
     _plot_curves(summary, cfg, res / "figures" / "budget_curves.png")
     md = _markdown(ctx, summary, cdf, sdf, best, miss, delta)
     (res / "RESULTS_T1.md").write_text(md, encoding="utf-8")
-    save_json({"complete": not miss, "n_missing": len(miss), "n_runs": int(len(runs)),
-               "split": ctx.split_stats, "pca": ctx.pca}, res / "manifest.json")
+    save_json(
+        {
+            "complete": not miss,
+            "n_missing": len(miss),
+            "n_runs": int(len(runs)),
+            "split": ctx.split_stats,
+            "pca": ctx.pca,
+        },
+        res / "manifest.json",
+    )
     LOGGER.info("Tier-1 report written to %s", res / "RESULTS_T1.md")
     return res / "RESULTS_T1.md"
 
@@ -237,7 +300,12 @@ def _plot_curves(summary: pd.DataFrame, cfg: dict, path: Path) -> None:
             if r.empty:
                 continue
             x = float(b) if b != ALL else np.nan
-            xs.append(x), ys.append(r.test_auc_mean.iloc[0]), lo.append(r.ci95_low.iloc[0]), hi.append(r.ci95_high.iloc[0])
+            (
+                xs.append(x),
+                ys.append(r.test_auc_mean.iloc[0]),
+                lo.append(r.ci95_low.iloc[0]),
+                hi.append(r.ci95_high.iloc[0]),
+            )
         xs = np.array(xs)
         finite = np.isfinite(xs)
         if n_all is None and finite.any():
@@ -262,20 +330,27 @@ def _markdown(ctx, summary, cdf, sdf, best, miss, delta) -> str:
     md = ["# Tier-1 results", ""]
     if miss:
         md += [f"> **INCOMPLETE** — {len(miss)} planned runs missing; numbers below are not final.", ""]
-    md += [f"Split: {st['by']} (salt `{st['salt']}`); posts {st['posts']}; labeled {st['labeled']}. "
-           f"Author clusters: {st['author_key']['hybrid']['n_clusters']}. "
-           "AUC is the mean over seeds of single-run test AUC; intervals: two-level bootstrap over authors and seeds.",
-           ""]
+    md += [
+        f"Split: {st['by']} (salt `{st['salt']}`); posts {st['posts']}; labeled {st['labeled']}. "
+        f"Author clusters: {st['author_key']['hybrid']['n_clusters']}. "
+        "AUC is the mean over seeds of single-run test AUC; intervals: two-level bootstrap over authors and seeds.",
+        "",
+    ]
     if len(cdf):
-        md += [f"## Confirmatory comparisons (Holm over {len(cdf)} tests, δ = {delta})", "",
-               "| # | Claim | A | B | N | ΔAUC | 95 % CI | 90 % CI | p (Holm) | Verdict |",
-               "|---|---|---|---|---|---|---|---|---|---|"]
+        md += [
+            f"## Confirmatory comparisons (Holm over {len(cdf)} tests, δ = {delta})",
+            "",
+            "| # | Claim | A | B | N | ΔAUC | 95 % CI | 90 % CI | p (Holm) | Verdict |",
+            "|---|---|---|---|---|---|---|---|---|---|",
+        ]
         for r in cdf.itertuples():
             a = r.a if r.a == r.a_resolved else f"{r.a} ({r.a_resolved})"
             b = r.b if r.b == r.b_resolved else f"{r.b} ({r.b_resolved})"
-            md.append(f"| {r.id} | {r.claim} | {a} | {b} | {r.budget} | {r.diff_auc:+.4f} | "
-                      f"[{r.ci95_low:+.4f}, {r.ci95_high:+.4f}] | [{r.ci90_low:+.4f}, {r.ci90_high:+.4f}] | "
-                      f"{r.p_holm:.3f} | {r.verdict} |")
+            md.append(
+                f"| {r.id} | {r.claim} | {a} | {b} | {r.budget} | {r.diff_auc:+.4f} | "
+                f"[{r.ci95_low:+.4f}, {r.ci95_high:+.4f}] | [{r.ci90_low:+.4f}, {r.ci90_high:+.4f}] | "
+                f"{r.p_holm:.3f} | {r.verdict} |"
+            )
         md.append("")
     bl = list(dict.fromkeys(summary.budget))
     md += ["## Test AUC by label budget", "", "| System | " + " | ".join(bl) + " |", "|---|" + "---|" * len(bl)]
@@ -285,14 +360,22 @@ def _markdown(ctx, summary, cdf, sdf, best, miss, delta) -> str:
         md.append(f"| {name} | " + " | ".join(cells) + " |")
     md += ["", "![budget curves](figures/budget_curves.png)", ""]
     if best:
-        md += ["## Best system / baseline per budget (chosen on in-budget validation AUC)", "",
-               "| Budget | Best system | Best baseline |", "|---|---|---|"]
+        md += [
+            "## Best system / baseline per budget (chosen on in-budget validation AUC)",
+            "",
+            "| Budget | Best system | Best baseline |",
+            "|---|---|---|",
+        ]
         for b in bl:
             md.append(f"| {b} | {best.get(('best_system', b), '')} | {best.get(('best_baseline', b), '')} |")
         md.append("")
     if len(sdf):
-        md += ["## Sensitivity (not part of the confirmatory family)", "",
-               "| A | B | N | ΔAUC | 95 % CI |", "|---|---|---|---|---|"]
+        md += [
+            "## Sensitivity (not part of the confirmatory family)",
+            "",
+            "| A | B | N | ΔAUC | 95 % CI |",
+            "|---|---|---|---|---|",
+        ]
         for r in sdf.itertuples():
             md.append(f"| {r.a} | {r.b} | {r.budget} | {r.diff_auc:+.4f} | [{r.ci95_low:+.4f}, {r.ci95_high:+.4f}] |")
         md.append("")

@@ -1,14 +1,22 @@
+"""Metadata autoencoder: corruption, reconstruction loss, embeddings."""
+
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from finsent.data import FeatureInfo
+from finsent.data.schema import FeatureInfo
 from finsent.models import MetadataAutoencoder, reconstruction_loss
 
 
 def _info():
-    return FeatureInfo(dense=["a", "b"], multi_hot=["m1", "m2", "m3"], categorical=["f1", "f2"],
-                       cardinalities=[5, 3], dense_mean=[1.0, -2.0], dense_std=[2.0, 0.5])
+    return FeatureInfo(
+        dense=["a", "b"],
+        multi_hot=["m1", "m2", "m3"],
+        categorical=["f1", "f2"],
+        cardinalities=[5, 3],
+        dense_mean=[1.0, -2.0],
+        dense_std=[2.0, 0.5],
+    )
 
 
 def _batch(n=64, seed=0):
@@ -43,7 +51,7 @@ def test_all_active_multi_hot_is_penalized():
     _, parts = reconstruction_loss(out, dense, multi, cat)
     assert parts["multi_hot"].item() > 5.0
     positive_only = F.binary_cross_entropy_with_logits(out["multi"], multi, reduction="none")[multi > 0].mean()
-    assert positive_only.item() < 1e-4             # the degenerate optimum of positive-only masking
+    assert positive_only.item() < 1e-4  # the degenerate optimum of positive-only masking
 
 
 def test_categorical_loss_ignores_missing_and_matches_manual():
@@ -69,8 +77,9 @@ def test_masking_only_in_training_mode_and_dense_is_standardized():
     z2, _, _ = ae(dense, multi, cat)
     assert torch.allclose(z1, z2)
     std = ae.encoder.standardize(dense)
-    np.testing.assert_allclose(std.numpy(), ((dense - torch.tensor([1.0, -2.0])) / torch.tensor([2.0, 0.5])).numpy(),
-                               rtol=1e-6)
+    np.testing.assert_allclose(
+        std.numpy(), ((dense - torch.tensor([1.0, -2.0])) / torch.tensor([2.0, 0.5])).numpy(), rtol=1e-6
+    )
     ae.train()
     torch.manual_seed(0)
     d, m, c = ae.corrupt(std, multi, cat)

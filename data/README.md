@@ -15,8 +15,8 @@ One CSV, one row per post:
 | `data.features.multi_hot` | 0/1 features |
 | `<field>_<value>` for each field in `data.features.categorical` | one-hot categorical features; a `<field>_nan` column or an all-zero group means missing |
 
-Columns not listed are ignored (and counted in `prepare_summary.json`).
-`scripts/make_synthetic_data.py` writes a file with this layout.
+Columns not listed are ignored (and counted in `prepare_summary.json`). `finsent prepare` writes the files below.
+`finsent synthetic` writes a file with this layout.
 
 ## Prepared files (`paths.processed_dir`)
 
@@ -26,5 +26,5 @@ Columns not listed are ignored (and counted in `prepare_summary.json`).
 | `vocab.json` | category names per field (index 0 = missing) |
 | `feature_info.json` | feature lists, cardinalities, train-split standardization statistics |
 | `prepare_summary.json` | row counts, label counts per split, missing rates, duplicate checks |
-| `targets.parquet` | teacher scores and weak targets (`build_targets.py`) |
+| `targets.parquet` | teacher scores and weak targets (`finsent targets`) |
 | `targets_summary.json` | PCA weights, teacher correlations, validation AUC of each teacher |

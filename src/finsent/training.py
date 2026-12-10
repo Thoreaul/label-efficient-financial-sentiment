@@ -1,4 +1,11 @@
-"""Batching and training: length-bucketed batches, mixed precision, early stopping."""
+"""Batching and the training loop.
+
+* :class:`PostArrays` -- column-oriented posts that every batch is gathered from;
+* :class:`LengthBucketSampler` / :class:`Collator` -- length-bucketed batches, dynamic padding;
+* :func:`fit` -- AdamW with separate learning rates, linear warmup/decay, gradient clipping, mixed
+  precision, early stopping or a fixed step budget, optional semi-supervised reconstruction;
+* :func:`predict` -- scores in input order; :func:`pretrain_metadata` -- autoencoder pretraining.
+"""
 
 from __future__ import annotations
 
@@ -13,8 +20,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Sampler
 
-from .data import UNLABELED, FeatureInfo, cat_col
-from .evaluate import auc_score
+from .data.schema import UNLABELED, FeatureInfo, cat_col
+from .stats import auc_score
 from .utils import autocast_dtype
 
 LOGGER = logging.getLogger(__name__)
@@ -28,18 +35,19 @@ class PostArrays:
     post_id: np.ndarray
     input_ids: list[np.ndarray]
     lengths: np.ndarray
-    dense: np.ndarray        # float32 [N, n_dense] (raw; standardized inside the model)
-    multi: np.ndarray        # float32 [N, n_multi]
-    cat: np.ndarray          # int64   [N, n_fields], 0 = missing
-    weak: np.ndarray         # float32 [N], teacher-ensemble target (nan if absent)
-    stance: np.ndarray       # int8    [N], 1 / 0 / -1 (unlabeled)
+    dense: np.ndarray  # float32 [N, n_dense] (raw; standardized inside the model)
+    multi: np.ndarray  # float32 [N, n_multi]
+    cat: np.ndarray  # int64   [N, n_fields], 0 = missing
+    weak: np.ndarray  # float32 [N], teacher-ensemble target (nan if absent)
+    stance: np.ndarray  # int8    [N], 1 / 0 / -1 (unlabeled)
 
     def __len__(self) -> int:
         return len(self.post_id)
 
     @classmethod
-    def build(cls, posts: pd.DataFrame, info: FeatureInfo, input_ids: list[list[int]],
-              weak: np.ndarray | None = None) -> "PostArrays":
+    def build(
+        cls, posts: pd.DataFrame, info: FeatureInfo, input_ids: list[list[int]], weak: np.ndarray | None = None
+    ) -> PostArrays:
         n = len(posts)
         ids = [np.asarray(x, dtype=np.int32) for x in input_ids]
         return cls(
@@ -48,7 +56,8 @@ class PostArrays:
             lengths=np.fromiter((len(x) for x in ids), dtype=np.int32, count=n),
             dense=posts[info.dense].to_numpy(np.float32) if info.dense else np.zeros((n, 0), np.float32),
             multi=posts[info.multi_hot].to_numpy(np.float32) if info.multi_hot else np.zeros((n, 0), np.float32),
-            cat=posts[[cat_col(f) for f in info.categorical]].to_numpy(np.int64) if info.categorical
+            cat=posts[[cat_col(f) for f in info.categorical]].to_numpy(np.int64)
+            if info.categorical
             else np.zeros((n, 0), np.int64),
             weak=np.full(n, np.nan, np.float32) if weak is None else weak.astype(np.float32),
             stance=posts["stance"].to_numpy(np.int8),
@@ -64,8 +73,9 @@ class LengthBucketSampler(Sampler[list[int]]):
     Evaluation (``shuffle=False``): globally sorted by length.
     """
 
-    def __init__(self, idx: np.ndarray, lengths: np.ndarray, batch_size: int, shuffle: bool,
-                 seed: int = 0, bucket_mult: int = 50):
+    def __init__(
+        self, idx: np.ndarray, lengths: np.ndarray, batch_size: int, shuffle: bool, seed: int = 0, bucket_mult: int = 50
+    ):
         self.idx, self.lengths = np.asarray(idx), lengths
         self.batch_size, self.shuffle, self.seed, self.mult = batch_size, shuffle, seed, bucket_mult
         self.epoch = 0
@@ -81,21 +91,23 @@ class LengthBucketSampler(Sampler[list[int]]):
         if not self.shuffle:
             order = self.idx[np.argsort(self.lengths[self.idx], kind="stable")]
             for s in range(0, len(order), bs):
-                yield order[s:s + bs].tolist()
+                yield order[s : s + bs].tolist()
             return
         rng = np.random.default_rng(self.seed + self.epoch)
         perm = rng.permutation(self.idx)
         batches = []
         for s in range(0, len(perm), bs * self.mult):
-            mega = perm[s:s + bs * self.mult]
+            mega = perm[s : s + bs * self.mult]
             mega = mega[np.argsort(self.lengths[mega], kind="stable")]
-            batches += [mega[i:i + bs] for i in range(0, len(mega), bs)]
+            batches += [mega[i : i + bs] for i in range(0, len(mega), bs)]
         for j in rng.permutation(len(batches)):
             yield batches[j].tolist()
 
 
 @dataclass
 class Collator:
+    """Gathers a batch of posts from :class:`PostArrays`, padding token ids to the batch maximum."""
+
     arrays: PostArrays
     pad_id: int = 0
     with_text: bool = True
@@ -123,12 +135,26 @@ class Collator:
         return batch
 
 
-def make_loader(arrays: PostArrays, idx: np.ndarray, batch_size: int, shuffle: bool, seed: int,
-                pad_id: int, with_text: bool, num_workers: int = 2) -> DataLoader:
+def make_loader(
+    arrays: PostArrays,
+    idx: np.ndarray,
+    batch_size: int,
+    shuffle: bool,
+    seed: int,
+    pad_id: int,
+    with_text: bool,
+    num_workers: int = 2,
+) -> DataLoader:
+    """DataLoader over ``idx`` with length-bucketed batches."""
     sampler = LengthBucketSampler(idx, arrays.lengths, batch_size, shuffle, seed)
-    return DataLoader(_IndexDataset(arrays), batch_sampler=sampler,
-                      collate_fn=Collator(arrays, pad_id, with_text), num_workers=num_workers,
-                      pin_memory=torch.cuda.is_available(), persistent_workers=num_workers > 0)
+    return DataLoader(
+        _IndexDataset(arrays),
+        batch_sampler=sampler,
+        collate_fn=Collator(arrays, pad_id, with_text),
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+        persistent_workers=num_workers > 0,
+    )
 
 
 class _IndexDataset(torch.utils.data.Dataset):
@@ -147,6 +173,8 @@ class _IndexDataset(torch.utils.data.Dataset):
 # Training
 @dataclass
 class TrainConfig:
+    """Optimization settings of one run (the ``train`` section of the config, overridden per run)."""
+
     epochs: int = 3
     batch_size: int = 64
     eval_batch_size: int = 256
@@ -160,8 +188,8 @@ class TrainConfig:
     patience: int = 2
     num_workers: int = 2
     log_every: int = 200
-    max_steps: int = 0               # > 0: exactly this many optimizer steps (overrides epochs/min_steps)
-    early_stopping: bool = True      # False: train the full schedule and keep the last checkpoint
+    max_steps: int = 0  # > 0: exactly this many optimizer steps (overrides epochs/min_steps)
+    early_stopping: bool = True  # False: train the full schedule and keep the last checkpoint
     unlabeled_batch_size: int = 256  # metadata-only batch per step for reconstruction on unlabeled posts
     extra: dict = field(default_factory=dict)
 
@@ -182,14 +210,22 @@ def _param_groups(model: torch.nn.Module, cfg: TrainConfig) -> list[dict]:
 
 
 def objective_loss(model, out: torch.Tensor, batch: dict) -> torch.Tensor:
+    """MSE to the weak target (weak objective) or BCE on self-reported stance (supervised)."""
     if model.objective == "weak":
         return F.mse_loss(out.float(), batch["weak"])
     return F.binary_cross_entropy_with_logits(out.float(), batch["stance"])
 
 
 @torch.inference_mode()
-def predict(model, arrays: PostArrays, idx: np.ndarray, device: torch.device, batch_size: int = 256,
-            pad_id: int = 0, num_workers: int = 2) -> np.ndarray:
+def predict(
+    model,
+    arrays: PostArrays,
+    idx: np.ndarray,
+    device: torch.device,
+    batch_size: int = 256,
+    pad_id: int = 0,
+    num_workers: int = 2,
+) -> np.ndarray:
     """Scores for ``idx`` in the same order as ``idx`` (batches are length-sorted internally)."""
     model.eval()
     amp = autocast_dtype(device)
@@ -200,13 +236,14 @@ def predict(model, arrays: PostArrays, idx: np.ndarray, device: torch.device, ba
         b = _to(batch, device)
         with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
             s, _ = model(b, with_recon=False)
-        for j, v in zip(batch["idx"].tolist(), s.float().cpu().numpy()):
+        for j, v in zip(batch["idx"].tolist(), s.float().cpu().numpy(), strict=True):
             out[pos[j]] = v
     return out
 
 
-def validation_score(model, arrays: PostArrays, val_idx: np.ndarray, device, cfg: TrainConfig,
-                     pad_id: int) -> tuple[float, dict]:
+def validation_score(
+    model, arrays: PostArrays, val_idx: np.ndarray, device, cfg: TrainConfig, pad_id: int
+) -> tuple[float, dict]:
     """Higher is better. Weak objective: -MSE to the ensemble target (no labels used).
     Supervised objective: AUC on labeled validation posts."""
     s = predict(model, arrays, val_idx, device, cfg.eval_batch_size, pad_id, cfg.num_workers)
@@ -227,13 +264,22 @@ def trainable_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
 
 
 def _metadata_batch(arrays: PostArrays, idx: np.ndarray, device: torch.device) -> tuple[torch.Tensor, ...]:
-    return tuple(torch.from_numpy(a[idx]).to(device, non_blocking=True)
-                 for a in (arrays.dense, arrays.multi, arrays.cat))
+    return tuple(
+        torch.from_numpy(a[idx]).to(device, non_blocking=True) for a in (arrays.dense, arrays.multi, arrays.cat)
+    )
 
 
-def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, cfg: TrainConfig,
-        device: torch.device, seed: int, pad_id: int = 0,
-        unlabeled_idx: np.ndarray | None = None) -> tuple[torch.nn.Module, list[dict]]:
+def fit(
+    model,
+    arrays: PostArrays,
+    train_idx: np.ndarray,
+    val_idx: np.ndarray,
+    cfg: TrainConfig,
+    device: torch.device,
+    seed: int,
+    pad_id: int = 0,
+    unlabeled_idx: np.ndarray | None = None,
+) -> tuple[torch.nn.Module, list[dict]]:
     """AdamW (separate LRs for adapters vs. new layers), linear warmup/decay, gradient clipping,
     mixed precision, early stopping on the validation criterion; restores the best checkpoint.
 
@@ -254,11 +300,10 @@ def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, c
         total = max(cfg.epochs * len(loader), cfg.min_steps, 1)
     n_evals = max(cfg.epochs, 1) if cfg.early_stopping else 1
     eval_at = set(np.linspace(total / n_evals, total, n_evals).round().astype(int).tolist())
-    use_unlabeled = (unlabeled_idx is not None and len(unlabeled_idx) > 0 and model.use_metadata
-                     and cfg.recon_alpha > 0)
+    use_unlabeled = unlabeled_idx is not None and len(unlabeled_idx) > 0 and model.use_metadata and cfg.recon_alpha > 0
     u_rng = np.random.default_rng(seed + 1_000_003)
     opt = torch.optim.AdamW(_param_groups(model, cfg))
-    sched = _linear_warmup(opt, math.ceil(cfg.warmup_ratio * total), total)
+    sched = linear_warmup(opt, math.ceil(cfg.warmup_ratio * total), total)
     amp = autocast_dtype(device)
     scaler = torch.amp.GradScaler("cuda", enabled=amp is torch.float16)
 
@@ -277,8 +322,7 @@ def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, c
         with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
             out, recon = model(b, with_recon=cfg.recon_alpha > 0)
             if use_unlabeled:
-                u = u_rng.choice(unlabeled_idx, size=min(cfg.unlabeled_batch_size, len(unlabeled_idx)),
-                                 replace=False)
+                u = u_rng.choice(unlabeled_idx, size=min(cfg.unlabeled_batch_size, len(unlabeled_idx)), replace=False)
                 _, recon_u, _ = model.metadata(*_metadata_batch(arrays, u, device))
                 n_l = b["idx"].numel()
                 recon = (recon.float() * n_l + recon_u.float() * len(u)) / (n_l + len(u))
@@ -296,16 +340,29 @@ def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, c
         run_obj += obj.item() * bs
         run_rec += recon.item() * bs
         if cfg.log_every and step % cfg.log_every == 0:
-            LOGGER.info("step %d/%d | %s loss %.4f | recon %.4f | %.0f posts/s", step, total,
-                        model.objective, run_obj / n, run_rec / n, n / (time.time() - t0))
+            LOGGER.info(
+                "step %d/%d | %s loss %.4f | recon %.4f | %.0f posts/s",
+                step,
+                total,
+                model.objective,
+                run_obj / n,
+                run_rec / n,
+                n / (time.time() - t0),
+            )
         if step in eval_at:
             score, val = validation_score(model, arrays, val_idx, device, cfg, pad_id)
-            rec = {"step": step, "epoch": step / len(loader), "train_objective": run_obj / n,
-                   "train_recon": run_rec / n, "posts_per_sec": n / (time.time() - t0), **val}
+            rec = {
+                "step": step,
+                "epoch": step / len(loader),
+                "train_objective": run_obj / n,
+                "train_recon": run_rec / n,
+                "posts_per_sec": n / (time.time() - t0),
+                **val,
+            }
             history.append(rec)
             LOGGER.info("eval | %s", {k: round(v, 4) for k, v in rec.items()})
             if not cfg.early_stopping:
-                pass                                   # last checkpoint is kept
+                pass  # last checkpoint is kept
             elif score > best + 1e-6:
                 best, bad, best_state = score, 0, trainable_state(model)
             else:
@@ -322,16 +379,27 @@ def fit(model, arrays: PostArrays, train_idx: np.ndarray, val_idx: np.ndarray, c
     return model, history
 
 
-def _linear_warmup(opt, warmup: int, total: int):
+def linear_warmup(opt, warmup: int, total: int):
+    """Linear warmup over ``warmup`` steps, then linear decay to zero at ``total``."""
+
     def f(step: int) -> float:
         if step < warmup:
             return (step + 1) / max(1, warmup)
         return max(0.0, (total - step) / max(1, total - warmup))
+
     return torch.optim.lr_scheduler.LambdaLR(opt, f)
 
 
-def pretrain_metadata(model, arrays: PostArrays, idx: np.ndarray, epochs: int, device: torch.device,
-                      batch_size: int = 512, lr: float = 1e-3, seed: int = 0) -> list[float]:
+def pretrain_metadata(
+    model,
+    arrays: PostArrays,
+    idx: np.ndarray,
+    epochs: int,
+    device: torch.device,
+    batch_size: int = 512,
+    lr: float = 1e-3,
+    seed: int = 0,
+) -> list[float]:
     """Self-supervised pretraining of the metadata autoencoder alone (no text, no labels)."""
     ae = model.metadata.to(device)
     opt = torch.optim.AdamW(ae.parameters(), lr=lr, weight_decay=0.01)
@@ -342,7 +410,7 @@ def pretrain_metadata(model, arrays: PostArrays, idx: np.ndarray, epochs: int, d
         perm = rng.permutation(idx)
         tot, n = 0.0, 0
         for s in range(0, len(perm), batch_size):
-            j = perm[s:s + batch_size]
+            j = perm[s : s + batch_size]
             dense = torch.from_numpy(arrays.dense[j]).to(device)
             multi = torch.from_numpy(arrays.multi[j]).to(device)
             cat = torch.from_numpy(arrays.cat[j]).to(device)

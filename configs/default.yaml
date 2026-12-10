@@ -1,5 +1,6 @@
-# Shared defaults. Dataset-specific column names go in a private config that
-# extends this file (configs/local.yaml, git-ignored; see configs/local.example.yaml).
+# Defaults for every run. Dataset-specific column names go in a private config that extends this
+# file (configs/local.yaml, git-ignored; see configs/local.example.yaml). The values below are the
+# ones behind the reported results; PLAN.md explains each protocol setting.
 
 seed: 42
 
@@ -25,7 +26,6 @@ data:
 labels:
   teachers: [roberta, finbert, vader]
   teacher_models: {}                # override Hugging Face ids, e.g. {finbert: /path/to/finbert}
-  ensemble: pca                     # weak target: pca | mean
   batch_size: 256
   max_length: 128
 
@@ -35,8 +35,6 @@ model:
   latent_dim: 128
   ae_hidden_dim: 512
   head_hidden_dim: 128
-  dropout: 0.1
-  mask_prob: 0.15                   # denoising: probability of masking each metadata field
   recon_weights: [1.0, 1.0, 1.0]    # dense, multi-hot, categorical
   lora:
     r: 16
@@ -55,128 +53,15 @@ train:
   head_lr: 1.0e-3
   weight_decay: 0.01
   warmup_ratio: 0.06
-  recon_alpha: 0.1                  # loss = objective + recon_alpha * reconstruction
+  recon_alpha: 0.1                  # loss = objective + recon_alpha * reconstruction (set per run)
   min_steps: 0
   max_grad_norm: 1.0
   patience: 2
   num_workers: 2
   log_every: 200
 
-sup_train: &sup_train               # supervised runs: fewer posts, so more passes and a step floor
-  epochs: 5
-  min_steps: 400
-
-methods:
-  # weak supervision: regress the label-free teacher ensemble on all training posts
-  weak_text:                  {objective: weak, text: true,  metadata: false}
-  weak_multimodal:            {objective: weak, text: true,  metadata: true}
-  weak_metadata:              {objective: weak, text: false, metadata: true}
-  # supervised: BCE on self-reported stance of labeled training posts
-  sup_text:                   {objective: supervised, text: true,  metadata: false, train: *sup_train}
-  sup_multimodal:             {objective: supervised, text: true,  metadata: true,  train: *sup_train}
-  sup_metadata:               {objective: supervised, text: false, metadata: true,  train: *sup_train}
-  # two-stage: weak pretraining, then supervised fine-tuning (same seed)
-  twostage_text:              {objective: supervised, text: true, metadata: false, init_from: weak_text, train: *sup_train}
-  twostage_multimodal:        {objective: supervised, text: true, metadata: true,  init_from: weak_multimodal, train: *sup_train}
-  # ablations of the metadata branch
-  weak_multimodal_norecon:    {objective: weak, text: true, metadata: true, train: {recon_alpha: 0.0}}
-  weak_multimodal_nomask:     {objective: weak, text: true, metadata: true, mask_prob: 0.0}
-  weak_multimodal_pretrained: {objective: weak, text: true, metadata: true, pretrain_metadata_epochs: 5}
-  # hyperparameter variants: the same tuning budget idea as the C grid of the linear baselines.
-  # One variant per family is selected by mean *validation* AUC (report.families).
-  sup_text_lora2e4:           {objective: supervised, text: true, metadata: false, train: {<<: *sup_train, encoder_lr: 2.0e-4, epochs: 8}}
-  sup_text_lora5e4:           {objective: supervised, text: true, metadata: false, train: {<<: *sup_train, encoder_lr: 5.0e-4, epochs: 8}}
-  sup_text_full2e5:           {objective: supervised, text: true, metadata: false, lora: {full_finetune: true}, train: {<<: *sup_train, encoder_lr: 2.0e-5}}
-  sup_text_full5e5:           {objective: supervised, text: true, metadata: false, lora: {full_finetune: true}, train: {<<: *sup_train, encoder_lr: 5.0e-5}}
-  sup_multimodal_lora2e4:     {objective: supervised, text: true, metadata: true, train: {<<: *sup_train, encoder_lr: 2.0e-4, epochs: 8}}
-  sup_multimodal_lora5e4:     {objective: supervised, text: true, metadata: true, train: {<<: *sup_train, encoder_lr: 5.0e-4, epochs: 8}}
-  sup_multimodal_full2e5:     {objective: supervised, text: true, metadata: true, lora: {full_finetune: true}, train: {<<: *sup_train, encoder_lr: 2.0e-5}}
-  sup_multimodal_full5e5:     {objective: supervised, text: true, metadata: true, lora: {full_finetune: true}, train: {<<: *sup_train, encoder_lr: 5.0e-5}}
-  twostage_text_lora2e4:      {objective: supervised, text: true, metadata: false, init_from: weak_text, train: {<<: *sup_train, encoder_lr: 2.0e-4, epochs: 8}}
-  twostage_text_lora5e4:      {objective: supervised, text: true, metadata: false, init_from: weak_text, train: {<<: *sup_train, encoder_lr: 5.0e-4, epochs: 8}}
-  twostage_multimodal_lora2e4: {objective: supervised, text: true, metadata: true, init_from: weak_multimodal, train: {<<: *sup_train, encoder_lr: 2.0e-4, epochs: 8}}
-  twostage_multimodal_lora5e4: {objective: supervised, text: true, metadata: true, init_from: weak_multimodal, train: {<<: *sup_train, encoder_lr: 5.0e-4, epochs: 8}}
-
-plan:
-  seeds: [0, 1, 2, 3, 4]
-  label_fracs: [0.01, 0.05, 0.25, 1.0]          # used by the linear baselines
-  stages:
-    main:
-      methods: [weak_text, weak_multimodal, weak_metadata, sup_text, sup_multimodal, sup_metadata,
-                twostage_text, twostage_multimodal]
-    label_efficiency:
-      methods: [sup_text, twostage_text, sup_multimodal, twostage_multimodal]
-      label_fracs: [0.01, 0.05, 0.25]
-      n_seeds: 3
-    ablations:
-      methods: [weak_multimodal_norecon, weak_multimodal_nomask, weak_multimodal_pretrained]
-      n_seeds: 3
-    tuning:
-      methods: [sup_text_lora2e4, sup_text_lora5e4, sup_text_full2e5, sup_text_full5e5,
-                sup_multimodal_lora2e4, sup_multimodal_lora5e4, sup_multimodal_full2e5, sup_multimodal_full5e5,
-                twostage_text_lora2e4, twostage_text_lora5e4, twostage_multimodal_lora2e4, twostage_multimodal_lora5e4]
-      n_seeds: 3
-
-eval:
-  n_boot: 2000
-
-report:
-  main_table: [teacher_roberta, teacher_finbert, teacher_vader, ensemble_mean, ensemble_pca, stacked_teachers,
-               meta_lr, tfidf_lr, tfidf_meta_lr,
-               weak_metadata, weak_text, weak_multimodal, weak_multimodal_norecon, weak_multimodal_nomask,
-               weak_multimodal_pretrained, sup_metadata, sup_text, sup_multimodal, twostage_text, twostage_multimodal,
-               sup_text_tuned, sup_multimodal_tuned, twostage_text_tuned, twostage_multimodal_tuned]
-  families:                          # hyperparameter variants; best by mean validation AUC is reported
-    sup_text_tuned: [sup_text, sup_text_lora2e4, sup_text_lora5e4, sup_text_full2e5, sup_text_full5e5]
-    sup_multimodal_tuned: [sup_multimodal, sup_multimodal_lora2e4, sup_multimodal_lora5e4, sup_multimodal_full2e5,
-                           sup_multimodal_full5e5]
-    twostage_text_tuned: [twostage_text, twostage_text_lora2e4, twostage_text_lora5e4]
-    twostage_multimodal_tuned: [twostage_multimodal, twostage_multimodal_lora2e4, twostage_multimodal_lora5e4]
-  labels:
-    teacher_roberta: Twitter-RoBERTa (zero-shot)
-    teacher_finbert: FinBERT (zero-shot)
-    teacher_vader: VADER
-    ensemble_mean: Teacher ensemble (mean)
-    ensemble_pca: Teacher ensemble (PCA) = weak target
-    stacked_teachers: Stacked teachers (LR on labels)
-    tfidf_lr: TF-IDF + LR (labels)
-    meta_lr: Metadata LR (labels)
-    tfidf_meta_lr: TF-IDF + metadata LR (labels)
-    sup_text_tuned: Supervised · text, tuned
-    sup_multimodal_tuned: Supervised · text + metadata, tuned
-    twostage_text_tuned: Weak → supervised · text, tuned
-    twostage_multimodal_tuned: Weak → supervised · text + metadata, tuned
-    weak_metadata: Weak · metadata only
-    weak_text: Weak · text (FinBERT-LoRA)
-    weak_multimodal: Weak · text + metadata
-    weak_multimodal_norecon: Weak · text + metadata, no reconstruction loss
-    weak_multimodal_nomask: Weak · text + metadata, no input masking
-    weak_multimodal_pretrained: Weak · text + metadata, pretrained AE
-    sup_metadata: Supervised · metadata only
-    sup_text: Supervised · text
-    sup_multimodal: Supervised · text + metadata
-    twostage_text: Weak → supervised · text
-    twostage_multimodal: Weak → supervised · text + metadata
-  comparisons:                       # paired bootstrap on test AUC, A vs. B
-    - [weak_text, ensemble_pca]        # does the student beat its own target?
-    - [weak_text, teacher_finbert]
-    - [weak_multimodal, weak_text]     # does metadata help (weak)?
-    - [sup_multimodal, sup_text]       # does metadata help (supervised)?
-    - [twostage_text, sup_text]        # does weak pretraining help?
-    - [twostage_multimodal, sup_multimodal]
-    - [sup_text, tfidf_lr]
-    - [tfidf_meta_lr, tfidf_lr]        # does metadata help a linear model?
-    - [sup_text_tuned, tfidf_lr]       # tuned FinBERT vs. TF-IDF, text only
-    - [sup_multimodal_tuned, sup_text_tuned]
-    - [sup_multimodal_tuned, tfidf_meta_lr]
-    - [twostage_multimodal_tuned, tfidf_meta_lr]
-  label_efficiency: [tfidf_lr, tfidf_meta_lr, sup_text, twostage_text, sup_multimodal, twostage_multimodal]
-  subgroup_methods: [weak_text, weak_multimodal, sup_text, sup_multimodal]
-  subgroups: []                       # categorical fields to break results down by
-  min_subgroup_n: 100
-
 # --------------------------------------------------------------------------- #
-# Tier-1 protocol (PLAN.md). Column names for the author key go in the private config.
+# Evaluation protocol (PLAN.md; "Tier 1"). Column names for the author key go in the private config.
 # --------------------------------------------------------------------------- #
 tier1:
   split:

@@ -1,8 +1,7 @@
-"""Shared helpers: seeding, device selection, config loading, JSON I/O."""
+"""Seeding, devices, logging and JSON I/O."""
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -12,21 +11,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import yaml
-
-LOGGER = logging.getLogger("finsent")
 
 
 def setup_logging(level: int = logging.INFO) -> None:
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    logging.basicConfig(level=level, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s", datefmt="%H:%M:%S")
 
 
 def set_seed(seed: int, deterministic: bool = False) -> None:
-    """Seed every RNG the pipeline touches."""
+    """Seed Python, NumPy and PyTorch (CPU and CUDA)."""
     import torch
 
     random.seed(seed)
@@ -40,6 +32,7 @@ def set_seed(seed: int, deterministic: bool = False) -> None:
 
 
 def get_device(prefer: str | None = None):
+    """CUDA if available, then Apple MPS, then CPU (or the device named by ``prefer``)."""
     import torch
 
     if prefer:
@@ -52,7 +45,7 @@ def get_device(prefer: str | None = None):
 
 
 def autocast_dtype(device):
-    """bf16 where the GPU supports it, fp16 otherwise (e.g. T4); no autocast on CPU."""
+    """bf16 where the GPU supports it, fp16 otherwise (e.g. T4); no autocast off CUDA."""
     import torch
 
     if device.type != "cuda":
@@ -60,31 +53,8 @@ def autocast_dtype(device):
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
-# --------------------------------------------------------------------------- #
-# Config
-# --------------------------------------------------------------------------- #
-def deep_merge(base: dict, override: dict) -> dict:
-    out = copy.deepcopy(base)
-    for k, v in override.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = deep_merge(out[k], v)
-        else:
-            out[k] = copy.deepcopy(v)
-    return out
-
-
-def load_config(path: str | Path) -> dict[str, Any]:
-    """Load a YAML config; ``extends: other.yaml`` (relative to this file) is merged underneath."""
-    path = Path(path)
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
-    parent = cfg.pop("extends", None)
-    if parent:
-        cfg = deep_merge(load_config(path.parent / parent), cfg)
-    return cfg
-
-
 def save_json(obj: Any, path: str | Path) -> None:
+    """Write ``obj`` as indented JSON, creating parent directories; NumPy scalars/arrays are converted."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -92,14 +62,14 @@ def save_json(obj: Any, path: str | Path) -> None:
 
 
 def load_json(path: str | Path) -> Any:
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
 def _json_default(o):
-    if isinstance(o, (np.integer,)):
+    if isinstance(o, np.integer):
         return int(o)
-    if isinstance(o, (np.floating,)):
+    if isinstance(o, np.floating):
         return float(o)
     if isinstance(o, np.ndarray):
         return o.tolist()
@@ -107,9 +77,14 @@ def _json_default(o):
 
 
 def git_commit() -> str | None:
-    """Commit hash of the code that produced a run (None outside a git checkout)."""
+    """Commit hash of the code that produced a run (``None`` outside a git checkout)."""
     try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL,
-                                       cwd=Path(__file__).resolve().parent).decode().strip()
+        return (
+            subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, cwd=Path(__file__).resolve().parent
+            )
+            .decode()
+            .strip()
+        )
     except Exception:
         return None

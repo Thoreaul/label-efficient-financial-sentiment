@@ -1,5 +1,5 @@
-# Copy to configs/local.yaml (git-ignored) and fill in the real column names.
-# Keep the private dataset's schema out of the public repository.
+# Template for the private config. Copy to configs/local.yaml (git-ignored) and fill in the real
+# column names; the dataset's schema stays out of the public repository.
 extends: default.yaml
 
 paths:
@@ -15,6 +15,11 @@ data:
     dense: [<continuous columns>]
     multi_hot: [<0/1 columns>]
     categorical: [<one-hot field prefixes>]
+  split:
+    key: [<prepared columns that are constant per author: profile fields, activity counts>]
 
-report:
-  subgroups: [<categorical fields to break results down by>]
+# Protocol v1 (scored once; see PLAN.md §11) is reproduced by overriding:
+# tier1:
+#   split: {salt: finsent-user-t1}
+#   budget_val_by: post
+#   extra_control_budgets: []

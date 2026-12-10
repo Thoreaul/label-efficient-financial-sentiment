@@ -1,4 +1,12 @@
-"""Metrics, thresholds and (paired) bootstrap inference, vectorized over resamples."""
+"""Metrics and inference.
+
+* AUC via the Mann-Whitney rank statistic, macro-F1 / balanced accuracy at a validation-chosen
+  threshold;
+* :func:`clustered_comparison` / :func:`clustered_auc_ci` -- two-level bootstrap over authors
+  (clusters) and training seeds, vectorized as weighted AUCs over ``[B, n]`` weight matrices;
+* :func:`holm` and :func:`verdict` -- family-wise error control and the four-way verdict
+  (supported / contradicted / equivalent / inconclusive) of the pre-registered comparisons.
+"""
 
 from __future__ import annotations
 
@@ -20,6 +28,7 @@ def _auc_rows(y: np.ndarray, s: np.ndarray) -> np.ndarray:
 
 
 def auc_score(y_true: np.ndarray, score: np.ndarray) -> float:
+    """ROC AUC with ties counted one half (equals scikit-learn's ``roc_auc_score``)."""
     y = np.asarray(y_true, np.float64)[None]
     return float(_auc_rows(y, np.asarray(score, np.float64)[None])[0])
 
@@ -43,6 +52,7 @@ def choose_threshold(y_val: np.ndarray, s_val: np.ndarray, n_grid: int = 199) ->
 
 
 def classification_metrics(y: np.ndarray, s: np.ndarray, threshold: float) -> dict[str, float]:
+    """AUC, macro-F1 and balanced accuracy at ``threshold``."""
     y = np.asarray(y, np.float64)
     pred = (np.asarray(s) >= threshold).astype(np.float64)
     tpr = (pred * y).sum() / max(y.sum(), 1)
@@ -54,59 +64,6 @@ def classification_metrics(y: np.ndarray, s: np.ndarray, threshold: float) -> di
         "threshold": float(threshold),
         "n": int(len(y)),
         "positive_rate": float(y.mean()),
-    }
-
-
-def bootstrap_metric_ci(y: np.ndarray, s: np.ndarray, n_boot: int = 2000, alpha: float = 0.05,
-                        seed: int = 0, chunk: int = 200) -> tuple[float, float]:
-    """Percentile CI for AUC; resamples are processed as [chunk, n] matrices."""
-    y, s = np.asarray(y, np.float64), np.asarray(s, np.float64)
-    rng = np.random.default_rng(seed)
-    vals = []
-    for start in range(0, n_boot, chunk):
-        idx = rng.integers(0, len(y), size=(min(chunk, n_boot - start), len(y)))
-        vals.append(_auc_rows(y[idx], s[idx]))
-    v = np.concatenate(vals)
-    return float(np.nanpercentile(v, 100 * alpha / 2)), float(np.nanpercentile(v, 100 * (1 - alpha / 2)))
-
-
-def paired_bootstrap(y: np.ndarray, s_a: np.ndarray, s_b: np.ndarray, n_boot: int = 2000,
-                     alpha: float = 0.05, seed: int = 0, chunk: int = 200) -> dict[str, float]:
-    """AUC(a) - AUC(b) on the same posts: point estimate, percentile CI, two-sided bootstrap p-value.
-
-    Both models are evaluated on identical resamples, so the comparison
-    accounts for their correlation.
-    """
-    y, a, b = (np.asarray(x, np.float64) for x in (y, s_a, s_b))
-    rng = np.random.default_rng(seed)
-    diffs = []
-    for start in range(0, n_boot, chunk):
-        idx = rng.integers(0, len(y), size=(min(chunk, n_boot - start), len(y)))
-        diffs.append(_auc_rows(y[idx], a[idx]) - _auc_rows(y[idx], b[idx]))
-    d = np.concatenate(diffs)
-    d = d[np.isfinite(d)]
-    est = auc_score(y, a) - auc_score(y, b)
-    p = 2 * min((d <= 0).mean(), (d >= 0).mean())
-    return {"diff_auc": est, "ci_low": float(np.percentile(d, 100 * alpha / 2)),
-            "ci_high": float(np.percentile(d, 100 * (1 - alpha / 2))), "p_value": float(min(1.0, p))}
-
-
-# --------------------------------------------------------------------------- #
-# Agreement with the (continuous) teacher-ensemble target
-# --------------------------------------------------------------------------- #
-def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
-    y, p = np.asarray(y_true, np.float64), np.asarray(y_pred, np.float64)
-    m = np.isfinite(y) & np.isfinite(p)
-    y, p = y[m], p[m]
-    mse = float(np.mean((p - y) ** 2))
-    var = float(np.var(y))
-    return {
-        "mse": mse,
-        "mae": float(np.mean(np.abs(p - y))),
-        "r2": 1.0 - mse / var if var > 0 else float("nan"),
-        "pearson": float(np.corrcoef(y, p)[0, 1]),
-        "spearman": float(np.corrcoef(rankdata(y), rankdata(p))[0, 1]),
-        "n": int(len(y)),
     }
 
 
@@ -150,12 +107,13 @@ def _seed_auc_matrix(y, S, W, chunk=250):
     out = np.empty((W.shape[0], S.shape[0]))
     for k in range(S.shape[0]):
         for a in range(0, W.shape[0], chunk):
-            out[a:a + chunk, k] = weighted_auc_rows(y, S[k], W[a:a + chunk])
+            out[a : a + chunk, k] = weighted_auc_rows(y, S[k], W[a : a + chunk])
     return out
 
 
-def clustered_comparison(y: np.ndarray, clusters: np.ndarray, A: dict, B: dict, n_boot: int = 2000,
-                         seed: int = 0) -> dict[str, float]:
+def clustered_comparison(
+    y: np.ndarray, clusters: np.ndarray, A: dict, B: dict, n_boot: int = 2000, seed: int = 0
+) -> dict[str, float]:
     """Mean-over-seeds AUC of A minus that of B, with a two-level bootstrap.
 
     ``A`` / ``B`` map seed -> score vector on the same posts. The estimand is the expected AUC of a
@@ -181,22 +139,36 @@ def clustered_comparison(y: np.ndarray, clusters: np.ndarray, A: dict, B: dict, 
     d = np.nanmean(MA[rows, da], axis=1) - np.nanmean(MB[rows, db], axis=1)
     d = d[np.isfinite(d)]
     ones = np.ones((1, len(y)))
-    est = float(np.mean([weighted_auc_rows(y, s, ones)[0] for s in SA])
-                - np.mean([weighted_auc_rows(y, s, ones)[0] for s in SB]))
+    est = float(
+        np.mean([weighted_auc_rows(y, s, ones)[0] for s in SA])
+        - np.mean([weighted_auc_rows(y, s, ones)[0] for s in SB])
+    )
     p = 2 * min((d <= 0).mean(), (d >= 0).mean())
-    return {"diff_auc": est, "ci95_low": float(np.percentile(d, 2.5)), "ci95_high": float(np.percentile(d, 97.5)),
-            "ci90_low": float(np.percentile(d, 5)), "ci90_high": float(np.percentile(d, 95)),
-            "p_value": float(min(1.0, p)), "paired_seeds": bool(paired), "n_seeds_a": len(ka),
-            "n_seeds_b": len(kb), "n_clusters": int(len(np.unique(clusters)))}
+    return {
+        "diff_auc": est,
+        "ci95_low": float(np.percentile(d, 2.5)),
+        "ci95_high": float(np.percentile(d, 97.5)),
+        "ci90_low": float(np.percentile(d, 5)),
+        "ci90_high": float(np.percentile(d, 95)),
+        "p_value": float(min(1.0, p)),
+        "paired_seeds": bool(paired),
+        "n_seeds_a": len(ka),
+        "n_seeds_b": len(kb),
+        "n_clusters": int(len(np.unique(clusters))),
+    }
 
 
-def clustered_auc_ci(y: np.ndarray, clusters: np.ndarray, S: dict, n_boot: int = 2000,
-                     seed: int = 0) -> tuple[float, float, float]:
+def clustered_auc_ci(
+    y: np.ndarray, clusters: np.ndarray, S: dict, n_boot: int = 2000, seed: int = 0
+) -> tuple[float, float, float]:
     """Mean-over-seeds AUC and its two-level bootstrap 95 % interval."""
     rng = np.random.default_rng(seed)
     ks = sorted(S)
-    M = _seed_auc_matrix(np.asarray(y, np.float64), np.stack([np.asarray(S[k], np.float64) for k in ks]),
-                         cluster_weights(clusters, n_boot, rng))
+    M = _seed_auc_matrix(
+        np.asarray(y, np.float64),
+        np.stack([np.asarray(S[k], np.float64) for k in ks]),
+        cluster_weights(clusters, n_boot, rng),
+    )
     draw = rng.integers(0, len(ks), size=(n_boot, len(ks)))
     v = np.nanmean(M[np.arange(n_boot)[:, None], draw], axis=1)
     est = float(np.mean([auc_score(y, S[k]) for k in ks]))
