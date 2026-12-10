@@ -1,0 +1,65 @@
+{
+  "by": "pseudo_user",
+  "salt": "finsent-user-t1v2",
+  "author_key": {
+    "K_full": {
+      "n_clusters": 14636,
+      "largest_cluster_frac": 0.010228809738503156,
+      "posts_in_singletons_frac": 0.04339495040577097,
+      "posts_per_cluster_quantiles": {
+        "0.5": 3.0,
+        "0.9": 16.0,
+        "0.99": 70.0
+      },
+      "clusters_over_1pct": 1
+    },
+    "K_cons": {
+      "n_clusters": 1354,
+      "largest_cluster_frac": 0.3150642470694319,
+      "posts_in_singletons_frac": 0.001671926660655245,
+      "posts_per_cluster_quantiles": {
+        "0.5": 10.0,
+        "0.9": 113.50000000000023,
+        "0.99": 741.2800000000007
+      },
+      "clusters_over_1pct": 7
+    },
+    "hybrid": {
+      "n_clusters": 6547,
+      "largest_cluster_frac": 0.019781334535617673,
+      "posts_in_singletons_frac": 0.017677336940186354,
+      "posts_per_cluster_quantiles": {
+        "0.5": 3.0,
+        "0.9": 25.0,
+        "0.99": 254.9399999999996
+      },
+      "clusters_over_1pct": 5
+    },
+    "n_cons_clusters_split": 2,
+    "posts_in_split_clusters_frac": 0.3383303276224827
+  },
+  "posts": {
+    "train": 73089,
+    "val": 12466,
+    "test": 20909
+  },
+  "labeled": {
+    "train": 12533,
+    "val": 1997,
+    "test": 4024
+  },
+  "pca": {
+    "names": [
+      "roberta",
+      "finbert",
+      "vader"
+    ],
+    "weights": [
+      0.4518819705393071,
+      0.18157874087865603,
+      0.3665392885820368
+    ],
+    "explained_variance_ratio": 0.7096904221748485,
+    "single_teacher": "roberta"
+  }
+}
