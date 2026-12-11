@@ -18,8 +18,10 @@ data:
   split:
     key: [<prepared columns that are constant per author: profile fields, activity counts>]
 
-# Protocol v1 (scored once; see PLAN.md §11) is reproduced by overriding:
-# tier1:
+# The post-level validation analysis (README, "Why validation must be author-disjoint") is
+# reproduced on its own partition by overriding:
+# paths: {output_dir: outputs_post_level, results_dir: results/post_level_validation}
+# experiment:
 #   split: {salt: finsent-user-t1}
 #   budget_val_by: post
 #   extra_control_budgets: []

@@ -34,7 +34,7 @@ def _parser() -> argparse.ArgumentParser:
     t = sub.add_parser("targets", help="teacher scores and the label-free weak target")
     t.add_argument("--config", required=True)
 
-    r = sub.add_parser("protocol", aliases=["tier1"], help="one stage of the evaluation protocol")
+    r = sub.add_parser("protocol", help="one stage of the experiments")
     r.add_argument("--config", required=True)
     r.add_argument("stage", choices=STAGES)
     r.add_argument("--jobs", type=int, default=1, help="threads for the baselines")

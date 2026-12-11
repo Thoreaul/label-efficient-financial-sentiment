@@ -19,7 +19,7 @@ import numpy as np
 from ..stats import auc_score
 from ..utils import autocast_dtype, git_commit, save_json, set_seed
 from .context import Context, budget_split, write_predictions
-from .design import budget_name, is_small, make_spec, run_path, spec_id, t1cfg, weak_name, weak_path, weak_seed
+from .design import budget_name, exp_cfg, is_small, make_spec, run_path, spec_id, weak_name, weak_path, weak_seed
 
 LOGGER = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ def load_stage1(model, path: Path) -> int:
 def _train_config(ctx: Context, b, n_train: int, **over):
     from ..training import TrainConfig
 
-    t = t1cfg(ctx.cfg)
+    t = exp_cfg(ctx.cfg)
     base = {k: v for k, v in ctx.cfg["train"].items() if k in {f.name for f in dataclasses.fields(TrainConfig)}}
     if b is not None and is_small(ctx.cfg, b):
         sc = t["small_schedule"]
@@ -112,7 +112,7 @@ def run_weak(ctx: Context, modality: str, target: str, mode: str, seed: int, for
         if modality != "text":
             raise ValueError("DAPT control is defined for the text encoder only")
         return run_dapt(ctx, mode, seed, out)
-    w = t1cfg(ctx.cfg)["weak"]
+    w = exp_cfg(ctx.cfg)["weak"]
     set_seed(seed)
     spec = make_spec(ctx.cfg, "sup_text" if modality == "text" else "sup_multimodal", mode=mode)
     model = build_model(ctx, spec, "weak")
@@ -168,14 +168,15 @@ def _mask_tokens(ids, attn, tok_special: set, mask_id: int, vocab: int, p: float
 
 
 def run_dapt(ctx: Context, mode: str, seed: int, out: Path) -> Path:
-    """Control for H2: masked-language-model training on the same posts for the same number of
-    steps as a stage-1 weak run; the encoder is then used exactly like a stage-1 model."""
+    """Control for the source of the weak-supervision gain: masked-language-model training on the
+    same posts for the same number of steps as a stage-1 weak run; the encoder is then used exactly
+    like a stage-1 model."""
     import torch
     from transformers import AutoModelForMaskedLM, AutoTokenizer
 
     from ..training import linear_warmup, make_loader
 
-    t = t1cfg(ctx.cfg)
+    t = exp_cfg(ctx.cfg)
     w, dcfg = t["weak"], t.get("dapt", {})
     set_seed(seed)
     name = ctx.cfg["model"]["text_model"]
@@ -312,7 +313,7 @@ def run_supervised(ctx: Context, spec: dict, b, seed: int, force: bool = False) 
         encoder_lr=float(spec["lr"]),
         weight_decay=float(spec["wd"]),
         recon_alpha=float(spec["alpha"]) if spec["modality"] == "multimodal" else 0.0,
-        unlabeled_batch_size=int(t1cfg(ctx.cfg)["ss_unlabeled_batch"]),
+        unlabeled_batch_size=int(exp_cfg(ctx.cfg)["ss_unlabeled_batch"]),
     )
     unl = ctx.pool if spec["ss"] else None
     t0 = time.time()
@@ -343,7 +344,7 @@ def run_supervised(ctx: Context, spec: dict, b, seed: int, force: bool = False) 
             "history": history,
             "stage1": init,
             "metadata_pretrain_losses": pre_losses,
-            "budget_val_by": t1cfg(ctx.cfg).get("budget_val_by", "author"),
+            "budget_val_by": exp_cfg(ctx.cfg).get("budget_val_by", "author"),
             "train_config": dataclasses.asdict(tcfg),
             "git_commit": git_commit(),
         },

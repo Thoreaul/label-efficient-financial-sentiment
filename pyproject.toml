@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "finsent"
 version = "1.0.0"
-description = "Label-efficient sentiment measurement on financial social media: weak supervision, metadata, and a pre-registered evaluation protocol"
+description = "Label-efficient sentiment measurement on financial social media: weak supervision and author metadata under author-disjoint evaluation"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Haoran Teng" }]

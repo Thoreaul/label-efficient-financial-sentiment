@@ -68,7 +68,7 @@ def test_clustered_comparison_detects_and_bounds():
 def test_holm_and_verdicts():
     adj = holm([0.01, 0.04, 0.03, 0.2])
     np.testing.assert_allclose(adj, [0.04, 0.09, 0.09, 0.2])
-    assert verdict(0.02, 0.01, (0.01, 0.03), 0.01) == "supported"
-    assert verdict(-0.02, 0.01, (-0.03, -0.01), 0.01) == "contradicted"
-    assert verdict(0.001, 0.5, (-0.004, 0.006), 0.01) == "not supported (equivalent)"
-    assert verdict(0.001, 0.5, (-0.02, 0.02), 0.01) == "inconclusive"
+    assert verdict(0.02, 0.01, (0.01, 0.03), 0.01) == "A > B"
+    assert verdict(-0.02, 0.01, (-0.03, -0.01), 0.01) == "A < B"
+    assert verdict(0.001, 0.5, (-0.004, 0.006), 0.01) == "equivalent"
+    assert verdict(0.001, 0.5, (-0.02, 0.02), 0.01) == "not significant"

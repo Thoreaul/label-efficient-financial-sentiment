@@ -27,7 +27,7 @@ train:
   num_workers: 0
   log_every: 0
 
-tier1:
+experiment:
   split: {by: pseudo_user, salt: synthetic}
   budgets: [100, all]
   small_budget: 100
@@ -51,10 +51,10 @@ tier1:
     - {family: twostage_text, budgets: [100]}
   self_training: {taus: [0.9], pool: 500}
   n_boot: 200
-  confirmatory:
-    - {claim: H1, a: twostage_text, b: sup_text, budgets: [100, all]}
-    - {claim: H2, a: twostage_text, b: twostage_text@shuffled, budgets: [100]}
-    - {claim: H4, a: sup_multimodal, b: sup_text, budgets: [100, all]}
-    - {claim: H6, a: best_system, b: best_baseline, budgets: [100, all]}
+  comparisons:
+    - {group: Weak pre-training, label: two-stage vs supervised (text), a: twostage_text, b: sup_text, budgets: [100, all]}
+    - {group: Source of the gain, label: teacher target vs shuffled target, a: twostage_text, b: twostage_text@shuffled, budgets: [100]}
+    - {group: Metadata, label: text + metadata vs text (supervised), a: sup_multimodal, b: sup_text, budgets: [100, all]}
+    - {group: Full system, label: full system vs best baseline, a: best_system, b: best_baseline, budgets: [100, all]}
   sensitivity:
     - {a: twostage_text@oracle, b: sup_text@oracle, budgets: [100]}

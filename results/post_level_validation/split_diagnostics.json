@@ -1,6 +1,6 @@
 {
   "by": "pseudo_user",
-  "salt": "finsent-user-t1v2",
+  "salt": "finsent-user-t1",
   "author_key": {
     "K_full": {
       "n_clusters": 14636,
@@ -39,14 +39,14 @@
     "posts_in_split_clusters_frac": 0.3383303276224827
   },
   "posts": {
-    "train": 73089,
-    "val": 12466,
-    "test": 20909
+    "train": 70692,
+    "val": 14709,
+    "test": 21063
   },
   "labeled": {
-    "train": 12533,
-    "val": 1997,
-    "test": 4024
+    "train": 12155,
+    "val": 2393,
+    "test": 4006
   },
   "pca": {
     "names": [
@@ -55,11 +55,11 @@
       "vader"
     ],
     "weights": [
-      0.4518819705393071,
-      0.18157874087865603,
-      0.3665392885820368
+      0.4523127944974409,
+      0.1809225162593837,
+      0.3667646892431755
     ],
-    "explained_variance_ratio": 0.7096904221748485,
+    "explained_variance_ratio": 0.7080210900356967,
     "single_teacher": "roberta"
   }
 }

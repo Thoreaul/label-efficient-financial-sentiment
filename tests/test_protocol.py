@@ -17,7 +17,7 @@ from finsent.data.splits import assign_splits
 from finsent.data.synthetic import SYNTHETIC_DATA_CONFIG, make_synthetic_posts
 from finsent.protocol.baselines import metadata_matrix
 from finsent.protocol.design import make_spec, spec_id, stage_a_specs, weak_seed
-from finsent.stats import auc_score
+from finsent.stats import VERDICTS, auc_score
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,6 +27,16 @@ ROOT = Path(__file__).resolve().parents[1]
 # --------------------------------------------------------------------------- #
 def _cfg():
     return yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())
+
+
+def test_legacy_section_name_is_read(tmp_path):
+    from finsent.config import load_config
+
+    (tmp_path / "base.yaml").write_text(yaml.safe_dump({"experiment": {"budgets": [100], "delta": 0.01}}))
+    (tmp_path / "old.yaml").write_text("extends: base.yaml\ntier1:\n  split: {key: [a]}\n  delta: 0.02\n")
+    cfg = load_config(tmp_path / "old.yaml")
+    assert "tier1" not in cfg
+    assert cfg["experiment"] == {"budgets": [100], "delta": 0.02, "split": {"key": ["a"]}}
 
 
 def test_spec_ids_unique_and_text_specs_ignore_metadata_knobs():
@@ -114,7 +124,7 @@ def test_protocol_end_to_end(tmp_path, tiny_dirs):
         "lora": {"r": 2, "alpha": 4},
     }
     cfg["train"] = {"num_workers": 0, "log_every": 0}
-    cfg["tier1"] = {
+    cfg["experiment"] = {
         "split": {"by": "pseudo_user", "salt": "t"},  # key fields reused from data.split (private config)
         "budgets": [40, 80, "all"],
         "small_budget": 40,
@@ -136,13 +146,13 @@ def test_protocol_end_to_end(tmp_path, tiny_dirs):
         "oracle": [{"family": "sup_text", "budgets": [40, "all"]}],
         "self_training": {"taus": [0.9], "pool": 200},
         "n_boot": 100,
-        "confirmatory": [
-            {"claim": "H1", "a": "twostage_text", "b": "sup_text", "budgets": [40, "all"]},
-            {"claim": "H2", "a": "twostage_text", "b": "twostage_text@dapt", "budgets": [80]},
-            {"claim": "H2", "a": "twostage_text", "b": "twostage_text@shuffled", "budgets": [80]},
-            {"claim": "H5", "a": "sup_multimodal", "b": "sup_multimodal@alpha0", "budgets": [80]},
-            {"claim": "H5", "a": "sup_multimodal_ss", "b": "sup_multimodal", "budgets": [40]},
-            {"claim": "H6", "a": "best_system", "b": "best_baseline", "budgets": [40, "all"]},
+        "comparisons": [
+            {"group": "W", "label": "w", "a": "twostage_text", "b": "sup_text", "budgets": [40, "all"]},
+            {"group": "S", "label": "dapt", "a": "twostage_text", "b": "twostage_text@dapt", "budgets": [80]},
+            {"group": "S", "label": "shuf", "a": "twostage_text", "b": "twostage_text@shuffled", "budgets": [80]},
+            {"group": "A", "label": "alpha", "a": "sup_multimodal", "b": "sup_multimodal@alpha0", "budgets": [80]},
+            {"group": "A", "label": "ss", "a": "sup_multimodal_ss", "b": "sup_multimodal", "budgets": [40]},
+            {"group": "F", "label": "full", "a": "best_system", "b": "best_baseline", "budgets": [40, "all"]},
         ],
         "sensitivity": [
             {"a": "sup_text@oracle", "b": "sup_text", "budgets": [40]},
@@ -161,7 +171,7 @@ def test_protocol_end_to_end(tmp_path, tiny_dirs):
         log = _run(p, "protocol", stage)
         assert "test AUC" not in log  # nothing before the report looks at the test split
     # the report refuses while anything is missing: remove one run and check
-    out = tmp_path / "out" / "tier1"
+    out = tmp_path / "out"
     victim = next((out / "runs").glob("sup_text__*/nall/seed10/metrics.json"))
     keep = victim.read_text()
     victim.unlink()
@@ -175,16 +185,14 @@ def test_protocol_end_to_end(tmp_path, tiny_dirs):
     victim.write_text(keep)
     _run(p, "protocol", "report")
 
-    res = tmp_path / "results" / "tier1"
-    md = (res / "RESULTS_T1.md").read_text()
-    assert "INCOMPLETE" not in md and "Confirmatory comparisons" in md
-    conf = pd.read_csv(res / "confirmatory.csv")
-    assert len(conf) == 8 and set(conf.verdict) <= {
-        "supported",
-        "contradicted",
-        "not supported (equivalent)",
-        "inconclusive",
-    }
+    res = tmp_path / "results"
+    md = (res / "RESULTS.md").read_text()
+    assert "INCOMPLETE" not in md and "Main comparisons" in md
+    conf = pd.read_csv(res / "comparisons.csv")
+    assert len(conf) == 8 and set(conf.verdict) <= set(VERDICTS)
+    assert list(conf.group[:2]) == ["W", "W"] and conf.label.iloc[0] == "w"
+    for fig in ("label_efficiency", "comparisons"):
+        assert (res / "figures" / f"{fig}.png").stat().st_size > 0
     assert (conf.p_holm >= conf.p_value - 1e-12).all()
     summ = pd.read_csv(res / "summary.csv")
     assert {"sup_text", "twostage_multimodal", "self_training", "tfidf_teacher_lr", "meta_lgbm"} <= set(summ.system)
@@ -193,7 +201,7 @@ def test_protocol_end_to_end(tmp_path, tiny_dirs):
     assert m["stage1"]["weak_seed"] == 10 and m["stage1"]["tensors"] > 0
     assert m["train_config"]["early_stopping"] is False  # small budget: fixed schedule
     assert m["budget_val_by"] == "author"
-    assert any((out / "runs").glob("twostage_text__*init-shuffled/n40/seed11/metrics.json"))  # exploratory controls
+    assert any((out / "runs").glob("twostage_text__*init-shuffled/n40/seed11/metrics.json"))  # extra controls budget
     sens = pd.read_csv(res / "sensitivity.csv")
     assert ((sens.b == "twostage_text@shuffled") & (sens.budget.astype(str) == "40")).any()
     big = json.loads(next((out / "runs").glob("sup_text__*/nall/seed10/metrics.json")).read_text())
@@ -212,7 +220,7 @@ def test_protocol_end_to_end(tmp_path, tiny_dirs):
     # replication on the text-hash split, reusing the primary selections
     rep = yaml.safe_load(p.read_text())
     rep["paths"] = {**rep["paths"], "output_dir": str(tmp_path / "out_text"), "results_dir": str(tmp_path / "res_text")}
-    rep["tier1"].update(
+    rep["experiment"].update(
         {
             "split": {"by": "text"},
             "budgets": [40, "all"],
@@ -222,21 +230,23 @@ def test_protocol_end_to_end(tmp_path, tiny_dirs):
             "ablations": [],
             "oracle": [],
             "sensitivity": [],
-            "confirmatory": [{"claim": "H1", "a": "twostage_text", "b": "sup_text", "budgets": [40, "all"]}],
+            "comparisons": [
+                {"group": "W", "label": "w", "a": "twostage_text", "b": "sup_text", "budgets": [40, "all"]}
+            ],
         }
     )
     q = tmp_path / "rep.yaml"
     q.write_text(yaml.safe_dump(rep))
     for stage in ("baselines", "final", "report"):
         _run(q, "protocol", stage)
-    rmd = (tmp_path / "res_text" / "tier1" / "RESULTS_T1.md").read_text()
+    rmd = (tmp_path / "res_text" / "RESULTS.md").read_text()
     assert "Split: text" in rmd and "INCOMPLETE" not in rmd
-    rs = pd.read_csv(tmp_path / "res_text" / "tier1" / "summary.csv")
+    rs = pd.read_csv(tmp_path / "res_text" / "summary.csv")
     assert "user_prior" in set(rs.system)  # only on the text split
-    assert not (tmp_path / "out_text" / "tier1" / "selection").exists()  # never re-selects
+    assert not (tmp_path / "out_text" / "selection").exists()  # never re-selects
     # primary and replication use different test posts
     ps = json.loads((res / "manifest.json").read_text())["split"]
-    rsplit = json.loads((tmp_path / "res_text" / "tier1" / "manifest.json").read_text())["split"]
+    rsplit = json.loads((tmp_path / "res_text" / "manifest.json").read_text())["split"]
     assert ps["by"] == "pseudo_user" and rsplit["by"] == "text"
 
 

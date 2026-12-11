@@ -74,7 +74,7 @@ def cluster_stats(key: pd.Series) -> dict:
 
 
 def hybrid_key(df: pd.DataFrame, fields: list[str], dense: list[str], max_frac: float) -> tuple[pd.Series, dict]:
-    """Author key of PLAN §2.
+    """Author key (docs/experimental_setup.md §1).
 
     ``K_cons``: the profile fields without activity counts (stable over time, but coarse);
     ``K_full``: all fields (fine, but a user's counts drift). Clusters of ``K_cons`` holding more
@@ -124,14 +124,15 @@ def budget_indices(
     validation share of ``val_frac`` inside the budget. The draw depends on ``seed`` and is nested
     across budgets for a fixed seed.
 
-    ``cluster`` given (author codes; protocol v2): validation authors are disjoint from training
+    ``cluster`` given (author codes; the default): validation authors are disjoint from training
     authors, as in the author-disjoint test split. Per seed, the training split's authors are
     shuffled and a prefix holding ``val_frac`` of the labeled posts becomes the validation-author
     pool; the budget takes ``(1 - val_frac) * b`` posts from the other authors and
     ``val_frac * b`` from those, each a stratified prefix of a per-seed permutation.
 
-    ``cluster`` None (protocol v1): post-level split -- every ``1/val_frac``-th post of each class.
-    Authors then appear on both sides, which rewards memorizing authors (PLAN.md §11).
+    ``cluster`` None (analysis only): post-level split -- every ``1/val_frac``-th post of each class.
+    Authors then appear on both sides, which rewards memorizing authors (README, "Why validation
+    must be author-disjoint").
     """
     lab = pool[stance[pool] != UNLABELED]
     if b != ALL and int(b) > len(lab):

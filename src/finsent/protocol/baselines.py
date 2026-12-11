@@ -1,5 +1,5 @@
 """Baselines on the same label budgets, in-budget validation sets and seeds as the neural models
-(PLAN §5).
+(docs/experimental_setup.md §4).
 
 Each label-using baseline chooses its own hyperparameters per run on the in-budget validation set;
 its grid is at least as large as the neural one, so any imbalance favours the baselines.
@@ -20,7 +20,7 @@ from ..data.schema import cat_col
 from ..stats import auc_score
 from ..utils import git_commit, save_json
 from .context import Context, budget_split, write_predictions
-from .design import baseline_names, baseline_path, budget_name, budgets, final_seeds, t1cfg
+from .design import baseline_names, baseline_path, budget_name, budgets, exp_cfg, final_seeds
 
 LOGGER = logging.getLogger(__name__)
 
@@ -173,7 +173,7 @@ def fit_baseline(
         auc, c, m = _grid(lr, [(f, C) for f in feats for C in CS], lambda c: Xs[c[0]], y, tr, va)
         return _score(m, Xs[c[0]]), {"features": c[0], "C": c[1], "val_auc": auc}
     if name == "self_training":
-        st = t1cfg(ctx.cfg)["self_training"]
+        st = exp_cfg(ctx.cfg)["self_training"]
         _, (f, C), base = _grid(lr, [(f, C) for f in feats for C in CS], lambda c: F.text[c[0]], y, tr, va)
         X = F.text[f]
         rng = np.random.default_rng([int(seed), 77])
@@ -221,7 +221,7 @@ def run_baseline(ctx: Context, F: Features, name: str, b, seed: int, force: bool
             "val_auc": val_auc,
             "oracle_val_auc": auc_score(ctx.stance[ctx.val_lab], s[ctx.val_lab]),
             "chosen": chosen,
-            "budget_val_by": t1cfg(ctx.cfg).get("budget_val_by", "author"),
+            "budget_val_by": exp_cfg(ctx.cfg).get("budget_val_by", "author"),
             "git_commit": git_commit(),
         },
         out / "metrics.json",

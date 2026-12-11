@@ -1,13 +1,13 @@
 # Defaults for every run. Dataset-specific column names go in a private config that extends this
 # file (configs/local.yaml, git-ignored; see configs/local.example.yaml). The values below are the
-# ones behind the reported results; PLAN.md explains each protocol setting.
+# ones behind the reported results; docs/experimental_setup.md explains each setting.
 
 seed: 42
 
 paths:
   processed_dir: data/processed     # prepared posts, targets, token cache (private)
   output_dir: outputs               # per-run metrics + per-post predictions (private)
-  results_dir: results              # aggregate tables and figures only (publishable)
+  results_dir: results/main         # aggregate tables and figures only (publishable)
 
 data:
   posts_csv: data/raw/posts.csv
@@ -61,17 +61,18 @@ train:
   log_every: 200
 
 # --------------------------------------------------------------------------- #
-# Evaluation protocol (PLAN.md; "Tier 1"). Column names for the author key go in the private config.
+# Experimental design (docs/experimental_setup.md). Column names for the author key go in the
+# private config. Configs written before this section was renamed call it ``tier1``.
 # --------------------------------------------------------------------------- #
-tier1:
+experiment:
   split:
     by: pseudo_user                 # pseudo_user | text (replication)
-    salt: finsent-user-t1v2         # v2 partition (v1 used finsent-user-t1; its test set was scored once)
+    salt: finsent-user-t1v2         # partition of the reported results (its test split was scored once)
     key: []                         # private: profile fields + asset flags + activity counts
   max_cluster_frac: 0.02            # K_cons clusters above this share of posts are split by K_full
   budgets: [100, 250, 500, 1000, 2500, 5000, 10000, all]
   budget_val_frac: 0.2              # validation lives inside the label budget
-  budget_val_by: author             # author-disjoint from the budget's training posts (v1: post)
+  budget_val_by: author             # author-disjoint from the budget's training posts (post: analysis only)
   small_budget: 1000                # N <= small_budget: fixed schedule, no early stopping
   small_schedule: {batch_size: 16, max_steps: 300, max_epochs: 20}
   large_schedule: {batch_size: 64, epochs: 8, patience: 2}
@@ -92,7 +93,7 @@ tier1:
   ss_unlabeled_batch: 256
   controls_budget: 1000
   controls: [mean, single, shuffled, dapt]
-  extra_control_budgets: [250]      # exploratory (added after v1; not in the Holm family)
+  extra_control_budgets: [250]      # additional comparisons, outside the Holm family
   ablation_budget: 1000
   ablations:                        # lists (not mappings) so that a derived config replaces them
     - {name: alpha0, alpha: 0.0}
@@ -106,16 +107,16 @@ tier1:
   self_training: {taus: [0.9, 0.95, 0.99], pool: 20000}
   delta: 0.01                       # smallest effect of interest (AUC)
   n_boot: 2000
-  confirmatory:                     # PLAN §9; Holm over all rows
-    - {claim: H1, a: twostage_text, b: sup_text, budgets: [250, 1000, all]}
-    - {claim: H2, a: twostage_text, b: twostage_text@shuffled, budgets: [1000]}
-    - {claim: H2, a: twostage_text, b: twostage_text@dapt, budgets: [1000]}
-    - {claim: H3, a: twostage_text, b: twostage_text@mean, budgets: [1000]}
-    - {claim: H3, a: twostage_text, b: twostage_text@single, budgets: [1000]}
-    - {claim: H4, a: sup_multimodal, b: sup_text, budgets: [250, 1000, all]}
-    - {claim: H5, a: sup_multimodal, b: sup_multimodal@alpha0, budgets: [1000]}
-    - {claim: H5, a: sup_multimodal_ss, b: sup_multimodal, budgets: [250, 1000]}
-    - {claim: H6, a: best_system, b: best_baseline, budgets: [250, 1000, all]}
+  comparisons:                      # main comparisons (docs/experimental_setup.md §8); Holm over all rows
+    - {group: Weak pre-training, label: two-stage vs supervised (text), a: twostage_text, b: sup_text, budgets: [250, 1000, all]}
+    - {group: Source of the gain, label: teacher target vs shuffled target, a: twostage_text, b: twostage_text@shuffled, budgets: [1000]}
+    - {group: Source of the gain, label: teacher target vs DAPT, a: twostage_text, b: twostage_text@dapt, budgets: [1000]}
+    - {group: Source of the gain, label: PCA weights vs teacher mean, a: twostage_text, b: twostage_text@mean, budgets: [1000]}
+    - {group: Source of the gain, label: PCA weights vs best single teacher, a: twostage_text, b: twostage_text@single, budgets: [1000]}
+    - {group: Metadata, label: text + metadata vs text (supervised), a: sup_multimodal, b: sup_text, budgets: [250, 1000, all]}
+    - {group: Autoencoder, label: reconstruction loss vs none, a: sup_multimodal, b: sup_multimodal@alpha0, budgets: [1000]}
+    - {group: Autoencoder, label: + unlabeled reconstruction vs labeled only, a: sup_multimodal_ss, b: sup_multimodal, budgets: [250, 1000]}
+    - {group: Full system, label: full system vs best baseline, a: best_system, b: best_baseline, budgets: [250, 1000, all]}
   sensitivity:
     - {a: twostage_text@oracle, b: sup_text@oracle, budgets: [250, 1000, all]}
     - {a: sup_multimodal@oracle, b: sup_text@oracle, budgets: [250, 1000, all]}
@@ -127,4 +128,5 @@ tier1:
     - {a: twostage_text, b: twostage_text@dapt, budgets: [250]}
     - {a: twostage_text, b: twostage_text@mean, budgets: [250]}
     - {a: twostage_text, b: twostage_text@single, budgets: [250]}
-  curve_baselines: [tfidf_lr, tfidf_meta_lr, tfidf_teacher_lr, self_training]
+  curve_systems: [twostage_multimodal, twostage_text, sup_multimodal, sup_text, tfidf_teacher_lr]
+  curve_references: [teacher_roberta]                 # zero-shot, drawn as a horizontal line

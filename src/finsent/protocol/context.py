@@ -21,7 +21,7 @@ from ..data.schema import UNLABELED, FeatureInfo
 from ..data.splits import assign_group_splits, budget_indices, hybrid_key
 from ..teachers import fit_pca_weights
 from ..utils import get_device, load_json
-from .design import t1cfg
+from .design import exp_cfg
 
 
 @dataclass
@@ -59,14 +59,14 @@ class Context:
 
 def load_context(cfg: dict, with_text: bool = True, device=None) -> Context:
     """Build the context; ``with_text`` also tokenizes the posts and builds the training arrays."""
-    t = t1cfg(cfg)
+    t = exp_cfg(cfg)
     df = load_prepared(cfg)
     text_split = df["split"].to_numpy()  # text-hash split of the preparation step
     sp = dict(t["split"])
     if not sp.get("key"):  # reuse the private author-key fields of data.split
         sp["key"] = ((cfg.get("data") or {}).get("split") or {}).get("key") or []
     if not sp["key"]:
-        raise ValueError("no author-key fields: set tier1.split.key (or data.split.key) in the private config")
+        raise ValueError("no author-key fields: set experiment.split.key (or data.split.key) in the private config")
     info0 = FeatureInfo.from_dict(load_json(paths(cfg)["processed_dir"] / "feature_info.json"))
     key, kstats = hybrid_key(df, sp["key"], info0.dense, float(t["max_cluster_frac"]))
     if sp.get("by", "pseudo_user") == "pseudo_user":
@@ -133,8 +133,9 @@ def load_context(cfg: dict, with_text: bool = True, device=None) -> Context:
 
 def budget_split(ctx: Context, b, seed: int) -> tuple[np.ndarray, np.ndarray]:
     """The budget's training and validation posts under the configured grouping
-    (``tier1.budget_val_by``: ``author`` in v2, ``post`` in v1)."""
-    t = t1cfg(ctx.cfg)
+    (``experiment.budget_val_by``: ``author`` by default; ``post`` only for the analysis of
+    post-level validation)."""
+    t = exp_cfg(ctx.cfg)
     by = t.get("budget_val_by", "author")
     if by not in ("author", "post"):
         raise ValueError(f"budget_val_by must be 'author' or 'post', not {by!r}")

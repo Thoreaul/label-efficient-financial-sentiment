@@ -1,4 +1,4 @@
-"""The pre-registered evaluation protocol (``PLAN.md``; called "Tier 1" in configs and outputs).
+"""The experiments: design, runs, baselines and the report (``docs/experimental_setup.md``).
 
 * :mod:`~finsent.protocol.design` -- families, label budgets, seeds, run specifications, output
   layout and validation-based selection;
@@ -9,7 +9,8 @@
 * :mod:`~finsent.protocol.stages` -- the resumable stage sequence driven by the CLI.
 
 Before the report, every stage reads validation data only. Output layout under
-``<paths.output_dir>/tier1``::
+``<paths.output_dir>`` (``<paths.output_dir>/tier1`` for outputs written before the layout was
+flattened)::
 
     weak/<stage-1 name>/seed<s>/{weights.pt, meta.json}         stage-1 models (shared across budgets)
     runs/<spec id>/n<budget>/seed<s>/{metrics.json, predictions.parquet}

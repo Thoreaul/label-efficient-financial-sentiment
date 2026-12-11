@@ -4,8 +4,8 @@
   threshold;
 * :func:`clustered_comparison` / :func:`clustered_auc_ci` -- two-level bootstrap over authors
   (clusters) and training seeds, vectorized as weighted AUCs over ``[B, n]`` weight matrices;
-* :func:`holm` and :func:`verdict` -- family-wise error control and the four-way verdict
-  (supported / contradicted / equivalent / inconclusive) of the pre-registered comparisons.
+* :func:`holm` and :func:`verdict` -- family-wise error control over the main comparisons and
+  the four-way reading of each one (A > B / A < B / equivalent / not significant).
 """
 
 from __future__ import annotations
@@ -188,11 +188,17 @@ def holm(pvalues) -> np.ndarray:
     return adj
 
 
+VERDICTS = ("A > B", "A < B", "equivalent", "not significant")
+
+
 def verdict(diff: float, p_holm: float, ci90: tuple[float, float], delta: float, alpha: float = 0.05) -> str:
-    """supported / contradicted (significant, Holm-adjusted) / not supported (equivalence: the 90 %
-    interval lies inside (-delta, +delta), i.e. TOST at 5 %) / inconclusive."""
+    """Reading of one comparison A - B.
+
+    ``A > B`` / ``A < B``: Holm-adjusted p below ``alpha``; ``equivalent``: the 90 % interval lies
+    inside (-delta, +delta) (two one-sided tests at 5 %); otherwise ``not significant``.
+    """
     if p_holm < alpha:
-        return "supported" if diff > 0 else "contradicted"
+        return VERDICTS[0] if diff > 0 else VERDICTS[1]
     if -delta < ci90[0] and ci90[1] < delta:
-        return "not supported (equivalent)"
-    return "inconclusive"
+        return VERDICTS[2]
+    return VERDICTS[3]

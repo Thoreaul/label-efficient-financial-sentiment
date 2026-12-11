@@ -1,4 +1,4 @@
-"""The protocol as a sequence of resumable stages (PLAN §6-§10).
+"""The experiments as a sequence of resumable stages (docs/experimental_setup.md §5-§10).
 
 =============  ==============================================================================
 stage          what it does
@@ -10,8 +10,8 @@ tune_a         full labels, tuning stage A (mode x learning rate) on the selecti
 tune_b         full labels, tuning stage B at the stage-A winner; selects the full-label configs
 tune_budgets   smaller budgets: stage-A grid with the full-label stage-B values; selects per budget
 final          selected configuration of every family, budget and final seed
-controls       H2/H3 stage-1 variants (mean, single, shuffled, DAPT) and their stage-2 runs
-ablations      H5 metadata-branch ablations
+controls       stage-1 controls (mean, single, shuffled, DAPT) and their stage-2 runs
+ablations      metadata-branch ablations
 oracle         sensitivity: re-selection on the large validation split
 report         the only step that scores the test split (:mod:`finsent.protocol.report`)
 status         selections made and planned runs still missing
@@ -38,6 +38,7 @@ from .design import (
     budgets,
     control_budgets,
     control_specs,
+    exp_cfg,
     final_seeds,
     load_selection,
     oracle_items,
@@ -48,7 +49,6 @@ from .design import (
     selected,
     stage_a_specs,
     stage_b_specs,
-    t1cfg,
     weak_path,
     weak_seed,
 )
@@ -91,12 +91,12 @@ def _weak_list(ctx, items, label):
 
 def modes(cfg: dict) -> list[str]:
     """Fine-tuning modes appearing in the stage-A grid."""
-    return list(dict.fromkeys(m for m, _ in t1cfg(cfg)["stage_a"]))
+    return list(dict.fromkeys(m for m, _ in exp_cfg(cfg)["stage_a"]))
 
 
 def weak_needed(cfg: dict) -> list[tuple]:
     """Stage-1 models needed: (modality, target, mode, seed)."""
-    t = t1cfg(cfg)
+    t = exp_cfg(cfg)
     if t.get("replicate"):
         # replication: only the modes selected for the two-stage families, final seeds
         items = []
@@ -110,15 +110,15 @@ def weak_needed(cfg: dict) -> list[tuple]:
 
 
 def tuning_families(cfg: dict) -> list[str]:
-    """Families the tuning stages cover (``tier1.families``)."""
-    return [f for f in FAMILIES if f in t1cfg(cfg).get("families", list(FAMILIES))]
+    """Families the tuning stages cover (``experiment.families``)."""
+    return [f for f in FAMILIES if f in exp_cfg(cfg).get("families", list(FAMILIES))]
 
 
 def run_stage(cfg: dict, stage: str, jobs: int = 1, allow_incomplete: bool = False) -> None:
     """Run one stage of the protocol (see the module docstring)."""
     if stage not in STAGES:
         raise ValueError(f"unknown stage {stage!r}; choose from {STAGES}")
-    t = t1cfg(cfg)
+    t = exp_cfg(cfg)
     sel_seeds = list(t["selection_seeds"])
     fams = tuning_families(cfg)
 
@@ -127,7 +127,7 @@ def run_stage(cfg: dict, stage: str, jobs: int = 1, allow_incomplete: bool = Fal
         return
     if stage == "diagnose":
         ctx = load_context(cfg, with_text=False)
-        out = paths(cfg)["results_dir"] / "tier1" / "split_diagnostics.json"
+        out = paths(cfg)["results_dir"] / "split_diagnostics.json"
         save_json({**ctx.split_stats, "pca": ctx.pca}, out)
         LOGGER.info("split diagnostics -> %s\n%s", out, ctx.split_stats)
         return
@@ -172,7 +172,7 @@ def run_stage(cfg: dict, stage: str, jobs: int = 1, allow_incomplete: bool = Fal
         runs = [(selected(cfg, f, b), b, seed) for f in fams for b in budgets(cfg) for seed in final_seeds(cfg, b)]
         _run_list(ctx, runs, "final")
     elif stage == "controls":
-        # confirmatory budget first, then exploratory ones (PLAN.md §11)
+        # budget of the main comparisons first, then the extra ones
         for b in control_budgets(cfg):
             specs = control_specs(cfg, b)
             items = [
